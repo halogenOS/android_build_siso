@@ -16,6 +16,7 @@ import (
 	log "github.com/golang/glog"
 	"golang.org/x/sync/errgroup"
 
+	"go.chromium.org/build/siso/mmapfile"
 	"go.chromium.org/build/siso/o11y/clog"
 )
 
@@ -105,10 +106,17 @@ func (p *fileParser) parseFile(ctx context.Context, fname string) error {
 	return nil
 }
 
-// readFile reads a file of fname in parallel.
+// readFile maps fname into memory. The returned slice is page-cache backed
+// (not on the Go heap) and is registered on State; sub-slices into it must
+// not outlive Load, which releases all mappings before returning.
 func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error) {
 	defer trace.StartRegion(ctx, "ninja.read").End()
-	return readFileInChunks(ctx, fname, p.sema)
+	buf, err := mmapfile.Read(fname)
+	if err != nil {
+		return nil, err
+	}
+	p.state.addMmap(buf)
+	return buf, nil
 }
 
 // readFileInChunks reads the whole file fname with one reader per chunk,
