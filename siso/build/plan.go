@@ -17,11 +17,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	log "github.com/golang/glog"
 
 	"go.chromium.org/build/siso/hashfs"
+	"go.chromium.org/build/siso/hashfs/osfs"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/ui"
 )
@@ -263,6 +265,16 @@ type scheduler struct {
 	prepareHeaderOnly bool
 
 	enableTrace bool
+
+	// sources are the source files marked by the walk over the graph,
+	// in the order of the walk. checkSources stats them.
+	sources []sourceFile
+}
+
+// sourceFile is a source file needed by the step of next.
+type sourceFile struct {
+	fname string
+	next  StepDef
 }
 
 func targetPath(ctx context.Context, g Graph, t Target) string {
@@ -340,6 +352,9 @@ func schedule(ctx context.Context, sched *scheduler, graph Graph, args ...string
 				return fmt.Errorf("failed in schedule %s: %w", sched.path.MaybeToWD(ctx, targetPath(ctx, graph, t)), err)
 			}
 		}
+	}
+	if err := sched.checkSources(ctx); err != nil {
+		return err
 	}
 	return sched.finish(ctx, started)
 }
@@ -623,30 +638,61 @@ func newScheduler(ctx context.Context, opt schedulerOption) *scheduler {
 }
 
 // mark marks target (exec root relative) as source file.
+// checkSources checks that the file exists once the walk over the graph is done.
 func (s *scheduler) mark(ctx context.Context, graph Graph, target Target, next StepDef) error {
 	fname, err := graph.TargetPath(ctx, target)
 	if err != nil {
 		return err
 	}
-	fi, err := s.hashFS.Stat(ctx, s.path.ExecRoot, fname)
+	s.sources = append(s.sources, sourceFile{fname: fname, next: next})
+	s.plan.targets[target].source = true
+	return nil
+}
+
+// checkSources stats the marked source files, as many at a time as
+// osfs.LstatSemaphore allows, so the requests to a slow file system
+// overlap. It returns the error of the first missing file in the order
+// of the walk.
+func (s *scheduler) checkSources(ctx context.Context) error {
+	errs := make([]error, len(s.sources))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range osfs.LstatSemaphore.Capacity() {
+		wg.Go(func() {
+			for i := next.Add(1) - 1; i < int64(len(s.sources)); i = next.Add(1) - 1 {
+				errs[i] = s.statSource(ctx, s.sources[i].fname)
+			}
+		})
+	}
+	wg.Wait()
+	defer func() {
+		s.sources = nil
+	}()
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		var neededBy string
+		if next := s.sources[i].next; next != nil && len(next.Outputs(ctx)) > 0 {
+			neededBy = s.path.MaybeToWD(ctx, next.Outputs(ctx)[0])
+		}
+		return MissingSourceError{
+			Target:   s.path.MaybeToWD(ctx, s.sources[i].fname),
+			NeededBy: neededBy,
+			Err:      err,
+		}
+	}
+	return nil
+}
+
+func (s *scheduler) statSource(ctx context.Context, fname string) error {
+	fi, err := s.hashFS.StatMtime(ctx, s.path.ExecRoot, fname)
 	if err == nil && fi.Target() != "" {
 		// resolve symlink for source file.
 		fsys := s.hashFS.FileSystem(ctx, s.path.ExecRoot)
 		_, err = fsys.Stat(fname)
 	}
-	if err != nil {
-		var neededBy string
-		if next != nil && len(next.Outputs(ctx)) > 0 {
-			neededBy = s.path.MaybeToWD(ctx, next.Outputs(ctx)[0])
-		}
-		return MissingSourceError{
-			Target:   s.path.MaybeToWD(ctx, fname),
-			NeededBy: neededBy,
-			Err:      err,
-		}
-	}
-	s.plan.targets[target].source = true
-	return nil
+	return err
 }
 
 func (s *scheduler) progressReport(format string, args ...any) {

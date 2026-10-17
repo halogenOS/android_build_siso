@@ -475,8 +475,19 @@ func TestBuild_Local_Inputs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hashfs load err: %v", err)
 	}
-	if !slices.Equal(st.MissingDigests, []string{fname}) {
-		t.Errorf("missing_digests=%q; want=%q", st.MissingDigests, []string{fname})
+	// All three source inputs land in missing_digests: the scheduler
+	// checks sources without queueing a digest, and nothing digests
+	// these local-only inputs before the state is saved.
+	want := []string{
+		filepath.ToSlash(filepath.Join(dir, "test/input0")),
+		filepath.ToSlash(filepath.Join(dir, "test/input1")),
+		fname,
+	}
+	got := slices.Clone(st.MissingDigests)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("missing_digests=%q; want=%q", got, want)
 	}
 
 	t.Logf("-- confirm no-op")

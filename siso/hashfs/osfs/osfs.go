@@ -31,7 +31,11 @@ import (
 
 // LstatSemaphore is a semaphore to control concurrent lstat,
 // to protect from thread exhaustion. b/365856347
-var LstatSemaphore = semaphore.New("osfs-lstat", runtimex.NumCPU()*2)
+// An lstat on a network file system waits far longer than it uses
+// a CPU, so at least minConcurrentLstats may run at a time.
+var LstatSemaphore = semaphore.New("osfs-lstat", max(runtimex.NumCPU()*2, minConcurrentLstats))
+
+const minConcurrentLstats = 256
 
 // defaultDigestXattr is default xattr for digest. http://shortn/_8GHggPD2vw
 const defaultDigestXattr = "google.digest.sha256"

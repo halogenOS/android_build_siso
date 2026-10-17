@@ -395,6 +395,12 @@ func (hfs *HashFS) Stat(ctx context.Context, root, fname string) (FileInfo, erro
 	return hfs.stat(ctx, root, fname, true)
 }
 
+// StatMtime is like Stat but does not queue a digest for a new entry.
+// Use it where only the existence, mtime or size of a file matters.
+func (hfs *HashFS) StatMtime(ctx context.Context, root, fname string) (FileInfo, error) {
+	return hfs.stat(ctx, root, fname, false)
+}
+
 func (hfs *HashFS) stat(ctx context.Context, root, fname string, needCompute bool) (FileInfo, error) {
 	if log.V(1) {
 		clog.Infof(ctx, "stat @%s %s", root, fname)
