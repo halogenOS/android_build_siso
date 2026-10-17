@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"time"
 
 	log "github.com/golang/glog"
@@ -35,7 +34,7 @@ func (b *Builder) setupRSP(ctx context.Context, step *Step) error {
 		// to avoid chtimes error with "no such file or directory"
 		// when rsp was removed by some other action. b/479933778
 		_, herr := b.hashFS.Stat(ctx, step.cmd.ExecRoot, rsp)
-		_, lerr := b.hashFS.OS.Lstat(ctx, filepath.Join(step.cmd.ExecRoot, rsp))
+		_, lerr := b.hashFS.OS.Lstat(ctx, absFromExecRoot(step.cmd.ExecRoot, rsp))
 		if herr == nil && errors.Is(lerr, fs.ErrNotExist) {
 			clog.Warningf(ctx, "unexpected rsp remove detected %q", rsp)
 			b.hashFS.Forget(ctx, step.cmd.ExecRoot, []string{rsp})
@@ -68,7 +67,7 @@ func (b *Builder) teardownRSP(ctx context.Context, step *Step) {
 		clog.Warningf(ctx, "failed to remove %s: %v", rsp, err)
 	}
 	// remove local file if it is used on local?
-	err = os.Remove(filepath.Join(step.cmd.ExecRoot, rsp))
+	err = os.Remove(absFromExecRoot(step.cmd.ExecRoot, rsp))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		clog.Warningf(ctx, "failed to remove %s: %v", rsp, err)
 	}

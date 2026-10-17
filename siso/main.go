@@ -56,7 +56,9 @@ var (
 )
 
 const versionID = "v1.5.8"
-const versionStr = "siso " + versionID
+// The suffix tells callers that this siso keeps absolute build outputs outside
+// the exec root.
+const versionStr = "siso " + versionID + "+absolute-outputs"
 
 func main() {
 	// Wraps sisoMain() because os.Exit() doesn't wait defers.

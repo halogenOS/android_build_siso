@@ -86,7 +86,7 @@ func (b *Builder) treeInput(ctx context.Context, dir, labelSuffix string, fixFn 
 	m := b.graph.InputDeps(ctx)
 	if !filepath.IsLocal(dir) {
 		// only allowed for dockerChrootPath=. in platform container image
-		absdir := filepath.ToSlash(filepath.Join(b.path.ExecRoot, dir))
+		absdir := filepath.ToSlash(absFromExecRoot(b.path.ExecRoot, dir))
 		if log.V(1) {
 			clog.Infof(ctx, "tree dir: %q %q -> %q", b.path.ExecRoot, dir, absdir)
 		}

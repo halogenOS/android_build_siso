@@ -21,6 +21,18 @@ func (b *Builder) allowREProxy(step *Step) bool {
 	return (b.reproxyExec.Enabled() && step.cmd.REProxyConfig != nil)
 }
 
+// mayRunRemote reports whether the step may run remotely: by remote exec,
+// by reproxy, or by remote exec wrapper.
+func (b *Builder) mayRunRemote(step *Step) bool {
+	if step.def.Binding("use_remote_exec_wrapper") != "" {
+		return true
+	}
+	if b.reproxyExec != nil && b.allowREProxy(step) {
+		return true
+	}
+	return b.allowRemote(step)
+}
+
 func (b *Builder) runStrategy(step *Step) func(context.Context, *Step) error {
 	// Check criteria for allowRemote and allowREProxy
 	// If the command doesn't meet either criteria, fallback to local.

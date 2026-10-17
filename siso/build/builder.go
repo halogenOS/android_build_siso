@@ -1227,10 +1227,16 @@ func (b *Builder) updateDeps(ctx context.Context, step *Step) error {
 		clog.Warningf(ctx, "update deps: no outputs")
 		return nil
 	}
-	output, err := filepath.Rel(step.cmd.Dir, step.cmd.Outputs[0])
-	if err != nil {
-		clog.Warningf(ctx, "update deps: failed to get rel %s,%s: %v", step.cmd.Dir, step.cmd.Outputs[0], err)
-		return nil
+	// deps log is keyed by the output path as written in the build
+	// manifest: cwd relative, or absolute if it is out of exec root.
+	output := step.cmd.Outputs[0]
+	if !filepath.IsAbs(output) {
+		var err error
+		output, err = filepath.Rel(step.cmd.Dir, output)
+		if err != nil {
+			clog.Warningf(ctx, "update deps: failed to get rel %s,%s: %v", step.cmd.Dir, step.cmd.Outputs[0], err)
+			return nil
+		}
 	}
 	fi, err := b.hashFS.Stat(ctx, step.cmd.ExecRoot, step.cmd.Outputs[0])
 	if err != nil {

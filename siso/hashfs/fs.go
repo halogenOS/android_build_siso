@@ -300,7 +300,7 @@ func (hfs *HashFS) TaintedFiles() []string {
 
 // AddMissingOutput adds a missing output.
 func (hfs *HashFS) AddMissingOutput(ctx context.Context, root, fname string) {
-	hfs.missingOutputs.Store(filepath.ToSlash(filepath.Join(root, fname)), true)
+	hfs.missingOutputs.Store(makeFullpath(root, fname), true)
 }
 
 // FileSystem returns FileSystem interface at dir.
@@ -1081,7 +1081,7 @@ func (hfs *HashFS) Entries(ctx context.Context, root string, inputs []string) ([
 		target := e.target
 		if target != "" {
 			var tname string
-			name := filepath.Join(root, fname)
+			name := makeFullpath(root, fname)
 			elink := e
 			for range maxSymlinks {
 				tname = makeFullpath(filepath.Dir(name), elink.target)
@@ -1239,8 +1239,9 @@ func (hfs *HashFS) Update(ctx context.Context, execRoot string, entries []Update
 
 	for _, ent := range entries {
 		clog.Infof(ctx, "update %v", ent)
-		fname := filepath.Join(execRoot, ent.Name)
-		fname = filepath.ToSlash(fname)
+		// ent.Name is relative to execRoot, or absolute when it is
+		// out of execRoot (e.g. an absolute build dir).
+		fname := makeFullpath(execRoot, ent.Name)
 		if ent.Entry == nil {
 			// UpdateEntry was captured by RetrieveUpdateEntriesFromLocal
 			// so the entry should exists in hfs.directory.

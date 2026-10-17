@@ -300,9 +300,13 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 		platform = step.cmd.REProxyConfig.Platform
 	}
 	relocatableReq := platform["InputRootAbsolutePath"] == ""
+	remote := b.mayRunRemote(step)
 	for _, dep := range deps {
 		// remote relocatableReq should not have absolute path dep.
-		if filepath.IsAbs(dep) {
+		// local step may have absolute path dep, e.g. header generated
+		// in build dir out of exec root. check it as other deps, so
+		// deps log keeps it.
+		if filepath.IsAbs(dep) && remote {
 			if relocatableReq {
 				clog.Warningf(ctx, "check deps: abs path in deps %s: platform=%v", dep, platform)
 				if platform != nil {
