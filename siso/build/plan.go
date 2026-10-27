@@ -239,7 +239,61 @@ type schedulerOption struct {
 	Prepare      bool
 	EnableTrace  bool
 	KnownWeights map[Target]int
+	// Selector selects the steps that the scheduler adds to the plan.
+	Selector stepSelector
 }
+
+// stepSelector selects the steps that the scheduler adds to the plan.
+type stepSelector interface {
+	// add hands over st, a step whose inputs the walk over the graph
+	// has scheduled, in the order of the walk.
+	add(ctx context.Context, sched *scheduler, graph Graph, st scheduledStep) error
+	// finish runs once the walk is done and the sources are checked.
+	// Its error stops the build.
+	finish(ctx context.Context, sched *scheduler, graph Graph) error
+	// outputPath returns where a step that the selector added writes
+	// its output fname.
+	outputPath(fname string) string
+	// beforeSteps runs once the plan is complete, before any step
+	// runs. Its error stops the build.
+	beforeSteps(ctx context.Context) error
+	// prepareStep runs right before step runs. Its error fails step.
+	prepareStep(ctx context.Context, step *Step) error
+	// afterSteps runs once the build of the plan ended, also when
+	// beforeSteps or a step failed.
+	afterSteps() error
+}
+
+// scheduledStep is a step whose inputs the walk over the graph has
+// scheduled.
+type scheduledStep struct {
+	target Target
+	edge   *Edge
+	step   *Step
+	// inputs are the inputs and the order-only inputs of the step.
+	inputs []Target
+	ignore bool
+}
+
+// allSteps selects every step, as the walk hands it over.
+type allSteps struct{}
+
+var _ stepSelector = allSteps{}
+
+func (allSteps) add(ctx context.Context, sched *scheduler, graph Graph, st scheduledStep) error {
+	sched.addScheduled(ctx, graph, st)
+	return nil
+}
+
+func (allSteps) finish(context.Context, *scheduler, Graph) error { return nil }
+
+func (allSteps) outputPath(fname string) string { return fname }
+
+func (allSteps) beforeSteps(context.Context) error { return nil }
+
+func (allSteps) prepareStep(context.Context, *Step) error { return nil }
+
+func (allSteps) afterSteps() error { return nil }
 
 // scheduler creates a plan.
 type scheduler struct {
@@ -266,6 +320,9 @@ type scheduler struct {
 
 	enableTrace bool
 
+	// selector selects the steps that the scheduler adds to the plan.
+	selector stepSelector
+
 	// sources are the source files marked by the walk over the graph,
 	// in the order of the walk. checkSources stats them.
 	sources []sourceFile
@@ -287,26 +344,49 @@ func targetPath(ctx context.Context, g Graph, t Target) string {
 
 // schedule schedules build plans for args from graph into sched.
 func schedule(ctx context.Context, sched *scheduler, graph Graph, args ...string) (retErr error) {
-	targets, err := graph.Targets(ctx, args...)
+	targets, err := resolveTargets(ctx, sched, graph, args...)
 	started := time.Now()
-	clog.Infof(ctx, "schedule targets: %v [%d]: %v", targets, graph.NumTargets(), err)
 	if err != nil {
-		if !experiments.Enabled("ignore-missing-targets", "") {
-			if len(args) <= 7 {
-				return TargetError{err: err, Suggests: suggestTargets(ctx, sched, graph, args...)}
-			}
-			return TargetError{err: fmt.Errorf("%w\ntarget error in too many targets. use `SISO_EXPERIMENTS=ignore-missing-targets` to ignore missing targets", err)}
-		}
-		ui.Default.PrintLines(ui.SGR(ui.Yellow, fmt.Sprintf("WARNING: ignore missing targets: %v\n\n", err)))
+		return err
 	}
 	if len(targets) == 0 {
-		if len(args) > 0 {
-			return TargetError{err: errors.New("no targets")}
-		}
 		// No explicit targets requested and the build file has no
 		// default/root targets. Return nil so the caller prints
 		// "ninja: no work to do." and exits 0, matching Ninja behavior.
 		return nil
+	}
+	sched.outDirs.init()
+	go sched.outDirs.run(ctx, sched.path)
+
+	err = walkTargets(ctx, sched, graph, targets)
+	if err != nil {
+		return err
+	}
+	if err := sched.checkSources(ctx); err != nil {
+		return err
+	}
+	if err := sched.selector.finish(ctx, sched, graph); err != nil {
+		return err
+	}
+	return sched.finish(ctx, started)
+}
+
+// resolveTargets returns the targets of graph for args, or its default
+// targets when args is empty.
+func resolveTargets(ctx context.Context, sched *scheduler, graph Graph, args ...string) ([]Target, error) {
+	targets, err := graph.Targets(ctx, args...)
+	clog.Infof(ctx, "schedule targets: %v [%d]: %v", targets, graph.NumTargets(), err)
+	if err != nil {
+		if !experiments.Enabled("ignore-missing-targets", "") {
+			if len(args) <= 7 {
+				return nil, TargetError{err: err, Suggests: suggestTargets(ctx, sched, graph, args...)}
+			}
+			return nil, TargetError{err: fmt.Errorf("%w\ntarget error in too many targets. use `SISO_EXPERIMENTS=ignore-missing-targets` to ignore missing targets", err)}
+		}
+		ui.Default.PrintLines(ui.SGR(ui.Yellow, fmt.Sprintf("WARNING: ignore missing targets: %v\n\n", err)))
+	}
+	if len(targets) == 0 && len(args) > 0 {
+		return nil, TargetError{err: errors.New("no targets")}
 	}
 	if len(args) > 0 {
 		var targetNames []string
@@ -317,11 +397,15 @@ func schedule(ctx context.Context, sched *scheduler, graph Graph, args ...string
 			ui.Default.PrintLines(fmt.Sprintf("target: %q\n    ->  %q\n\n", args, targetNames))
 		}
 	}
-	sched.outDirs.init()
-	go sched.outDirs.run(ctx, sched.path)
+	return targets, nil
+}
 
+// walkTargets walks the graph from targets and from the validations that
+// it finds, and hands the steps over to the selector of sched.
+func walkTargets(ctx context.Context, sched *scheduler, graph Graph, targets []Target) error {
 	// validationQueue collects validation targets found during scheduling.
 	var validationQueue []Target
+	var err error
 	for _, t := range targets {
 		switch sched.plan.targets[t].scan {
 		case scanStateNotVisited:
@@ -353,10 +437,7 @@ func schedule(ctx context.Context, sched *scheduler, graph Graph, args ...string
 			}
 		}
 	}
-	if err := sched.checkSources(ctx); err != nil {
-		return err
-	}
-	return sched.finish(ctx, started)
+	return nil
 }
 
 // DependencyCycleError is error type for dependency cycle.
@@ -467,8 +548,8 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 	// Add found validations to the validations queue to be scheduled later.
 	validationQueue = append(validationQueue, newEdge.Validations...)
 	newStep := newEdge.StepDef
-	isPhonyOutput := newStep.Binding("phony_output") != ""
-	targets[target].phonyOutput = isPhonyOutput
+	writesPhonyOutput := isPhonyOutput(newStep)
+	targets[target].phonyOutput = writesPhonyOutput
 	if log.V(1) {
 		clog.Infof(ctx, "schedule %v inputs:%d outputs:%d", newStep, len(newEdge.Inputs), len(newEdge.Outputs))
 	}
@@ -525,7 +606,8 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 	}
 	targets[target].step = step
 	orderOnlyIndex := len(newEdge.Inputs)
-	for i, in := range append(newEdge.Inputs, newEdge.OrderOnly...) {
+	inputs := slices.Concat(newEdge.Inputs, newEdge.OrderOnly)
+	for i, in := range inputs {
 		if targets[in].scan != scanStateDone {
 			// if this target is ignored, but "in" is header,
 			// then it will not ignore steps to generate "in"
@@ -562,7 +644,34 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 				return validationQueue, fmt.Errorf("schedule %s: %w", targetPath(ctx, graph, in), err)
 			}
 		}
-		if !targets[in].source && !ignore {
+		if i < orderOnlyIndex && targets[in].phonyOutput && !writesPhonyOutput {
+			// non-phony_output rule can't depend on phony_output.
+			// i.e. step's outputs should be phony outputs
+			// phony_output is always dirty,
+			// so such a non-phony output rule always rebuilds.
+			return validationQueue, fmt.Errorf("schedule: non phony_output %q depends on phony_output %q", targetPath(ctx, graph, target), targetPath(ctx, graph, in))
+		}
+	}
+	err = sched.selector.add(ctx, sched, graph, scheduledStep{
+		target: target,
+		edge:   newEdge,
+		step:   step,
+		inputs: inputs,
+		ignore: ignore,
+	})
+	if err != nil {
+		return validationQueue, fmt.Errorf("schedule %s: %w", targetPath(ctx, graph, target), err)
+	}
+	return validationQueue, nil
+}
+
+// addScheduled adds st to the plan: it makes the step wait for the steps
+// that produce its inputs, unless it is ignored.
+func (s *scheduler) addScheduled(ctx context.Context, graph Graph, st scheduledStep) {
+	targets := s.plan.targets
+	step := st.step
+	for _, in := range st.inputs {
+		if !targets[in].source && !st.ignore {
 			// If in is not marked (i.e. source), some step
 			// will generate it, so need to wait for it
 			// before running this step.
@@ -576,24 +685,16 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 			targets[in].waits = append(targets[in].waits, step)
 			step.nwaits++
 		}
-		if i < orderOnlyIndex && targets[in].phonyOutput && !isPhonyOutput {
-			// non-phony_output rule can't depend on phony_output.
-			// i.e. step's outputs should be phony outputs
-			// phony_output is always dirty,
-			// so such non-phony output rule always rebuild.
-			return validationQueue, fmt.Errorf("schedule: non phony_output %q depends on phony_output %q", targetPath(ctx, graph, target), targetPath(ctx, graph, in))
-		}
 	}
-	if ignore {
-		clog.Infof(ctx, "sched: ignore target %s", targetPath(ctx, graph, target))
-		return validationQueue, nil
+	if st.ignore {
+		clog.Infof(ctx, "sched: ignore target %s", targetPath(ctx, graph, st.target))
+		return
 	}
 	if log.V(1) {
-		clog.Infof(ctx, "sched: add target %s: %s", targetPath(ctx, graph, target), newStep)
+		clog.Infof(ctx, "sched: add target %s: %s", targetPath(ctx, graph, st.target), st.edge.StepDef)
 	}
-	step.outputs = newEdge.Outputs
-	sched.addStep(ctx, step, graph, target)
-	return validationQueue, nil
+	step.outputs = st.edge.Outputs
+	s.addStep(ctx, step, graph, st.target)
 }
 
 // newScheduler creates new scheduler.
@@ -634,6 +735,7 @@ func newScheduler(ctx context.Context, opt schedulerOption) *scheduler {
 		prepare:           opt.Prepare,
 		prepareHeaderOnly: prepareHeaderOnly,
 		enableTrace:       opt.EnableTrace,
+		selector:          opt.Selector,
 	}
 }
 
@@ -655,16 +757,9 @@ func (s *scheduler) mark(ctx context.Context, graph Graph, target Target, next S
 // of the walk.
 func (s *scheduler) checkSources(ctx context.Context) error {
 	errs := make([]error, len(s.sources))
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for range osfs.LstatSemaphore.Capacity() {
-		wg.Go(func() {
-			for i := next.Add(1) - 1; i < int64(len(s.sources)); i = next.Add(1) - 1 {
-				errs[i] = s.statSource(ctx, s.sources[i].fname)
-			}
-		})
-	}
-	wg.Wait()
+	forEachStat(len(s.sources), func(i int) {
+		errs[i] = s.statSource(ctx, s.sources[i].fname)
+	})
 	defer func() {
 		s.sources = nil
 	}()
@@ -683,6 +778,22 @@ func (s *scheduler) checkSources(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// forEachStat calls f for each index below n, as many at a time as
+// osfs.LstatSemaphore allows, so the requests of f to a slow file system
+// overlap.
+func forEachStat(n int, f func(i int)) {
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range osfs.LstatSemaphore.Capacity() {
+		wg.Go(func() {
+			for i := next.Add(1) - 1; i < int64(n); i = next.Add(1) - 1 {
+				f(int(i))
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func (s *scheduler) statSource(ctx context.Context, fname string) error {
@@ -781,7 +892,7 @@ func (s *scheduler) addStep(ctx context.Context, step *Step, graph Graph, target
 		// don't add output for phony targets. https://crbug.com/1517575
 		for _, output := range step.outputs {
 			s.plan.targets[output].output = true
-			s.outDirs.ensure(targetPath(ctx, graph, output))
+			s.outDirs.ensure(s.selector.outputPath(targetPath(ctx, graph, output)))
 		}
 	}
 	if log.V(1) {

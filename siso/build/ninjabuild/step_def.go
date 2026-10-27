@@ -38,6 +38,8 @@ import (
 	"go.chromium.org/build/siso/toolsupport/shutil"
 )
 
+var _ build.StepDef = (*StepDef)(nil)
+
 // StepDef is a ninja build step definition.
 type StepDef struct {
 	id   string
@@ -204,7 +206,12 @@ func (s *StepDef) ActionName() string {
 
 // Args returns command line arguments of the step.
 func (s *StepDef) Args(ctx context.Context) []string {
-	args := stepArgs(s.edge)
+	return s.args(ctx, s.edge.Binding("command"))
+}
+
+// args returns the arguments of cmdline, the command of the step.
+func (s *StepDef) args(ctx context.Context, cmdline string) []string {
+	args := stepArgs(cmdline)
 	if len(args) > 3 && args[0] == "ninja" && args[1] == "-t" && args[2] == "msvc" {
 		flagSet := flag.NewFlagSet("ninja-msvc", flag.ContinueOnError)
 		tool := "msvc"
@@ -225,8 +232,7 @@ func (s *StepDef) Args(ctx context.Context) []string {
 	return args
 }
 
-func stepArgs(edge *ninjautil.Edge) []string {
-	cmdline := edge.Binding("command")
+func stepArgs(cmdline string) []string {
 	if runtime.GOOS == "windows" {
 		args, err := cmdutil.Split(cmdline)
 		if err != nil {
@@ -337,6 +343,19 @@ func (s *StepDef) Binding(name string) string {
 	return s.edge.Binding(name)
 }
 
+// RefersTo returns the first of variables that the command or the rspfile
+// content of the step refers to, directly or through the bindings and
+// variables that they refer to, and whether they refer to one.
+func (s *StepDef) RefersTo(variables []string) (string, bool, error) {
+	for _, name := range []string{"command", "rspfile_content"} {
+		variable, ok, err := s.edge.RefersTo(name, variables)
+		if err != nil || ok {
+			return variable, ok, err
+		}
+	}
+	return "", false, nil
+}
+
 // Depfile returns exec-root relative depfile path or empty if not set.
 func (s *StepDef) Depfile(ctx context.Context) string {
 	depfile := s.edge.UnescapedBinding("depfile")
@@ -445,9 +464,27 @@ func (s *StepDef) DepInputs(ctx context.Context) (iter.Seq[string], error) {
 	ctx, span := trace.NewSpan(ctx, "stepdef-dep-inputs")
 	defer span.Close(nil)
 	if s.deps == nil && s.deperr == nil {
-		s.deps, s.deperr = depInputs(ctx, s)
+		var output string
+		if outputs := s.edge.Outputs(); len(outputs) > 0 {
+			output = outputs[0].Path()
+		}
+		s.deps, s.deperr = depInputs(ctx, s, stepDeps{
+			source:  s.globals.deps,
+			output:  output,
+			depfile: s.Depfile(ctx),
+		})
 	}
 	return s.deps, s.deperr
+}
+
+// stepDeps is where depInputs reads the recorded deps of a step.
+type stepDeps struct {
+	source depsSource
+	// output is the first output of the step, as the build manifest
+	// writes it. source records the deps of the step under it.
+	output string
+	// depfile is the depfile of the step relative to the exec root.
+	depfile string
 }
 
 type depsPath struct {
@@ -455,25 +492,26 @@ type depsPath struct {
 	canonpath string
 }
 
-// depInputs returns deps inputs of the step.
-func depInputs(ctx context.Context, s *StepDef) (iter.Seq[string], error) {
+// depInputs returns the deps inputs of the step that recorded names.
+func depInputs(ctx context.Context, s *StepDef, recorded stepDeps) (iter.Seq[string], error) {
 	var deps []string
 	var err error
 	switch s.edge.Binding("deps") {
 	case "gcc", "msvc":
 		// deps info is stored in deps log.
-		outputs := s.edge.Outputs()
-		if len(outputs) == 0 {
+		out := recorded.output
+		if out == "" {
 			return nil, fmt.Errorf("%w: no outputs", build.ErrMissingDeps)
 		}
-		out := outputs[0].Path()
+		depsLog := recorded.source.log
+		depsPaths := recorded.source.paths
 		var key DepsLogKey
 		var depIDs []int
-		depIDs, key, err = s.globals.depsLog.RetrieveIDs(ctx, out)
+		depIDs, key, err = depsLog.RetrieveIDs(ctx, out)
 		if err != nil {
 			return nil, fmt.Errorf("%w: failed to lookup deps log %s: %w", build.ErrMissingDeps, out, err)
 		}
-		state, err := s.globals.depsLog.CheckKey(ctx, s.globals.hashFS, s.globals.path, key)
+		state, err := depsLog.CheckKey(ctx, s.globals.hashFS, s.globals.path, key)
 		if log.V(1) {
 			clog.Infof(ctx, "depslog %s: %s %d", out, state, len(deps))
 		}
@@ -487,8 +525,8 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[string], error) {
 		}
 		return func(yield func(string) bool) {
 			for _, depID := range depIDs {
-				if depID < 0 || depID >= len(s.globals.depsPaths) {
-					in, err := s.globals.depsLog.Path(depID)
+				if depID < 0 || depID >= len(depsPaths) {
+					in, err := depsLog.Path(depID)
 					if err != nil {
 						clog.Warningf(ctx, "unexpected dep id=%d for %q: %v", depID, out, err)
 						continue
@@ -499,9 +537,9 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[string], error) {
 					}
 					continue
 				}
-				dp := s.globals.depsPaths[depID].Load()
+				dp := depsPaths[depID].Load()
 				if dp == nil {
-					in, err := s.globals.depsLog.Path(depID)
+					in, err := depsLog.Path(depID)
 					if err != nil {
 						clog.Warningf(ctx, "unexpected depid=%d for %q: %v", depID, out, err)
 						continue
@@ -512,7 +550,7 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[string], error) {
 					}
 					// dp should be the same for depID, so
 					// no need to use compareAndSwap.
-					s.globals.depsPaths[depID].Store(dp)
+					depsPaths[depID].Store(dp)
 				}
 				in := dp.canonpath
 				if !yield(in) {
@@ -527,7 +565,7 @@ func depInputs(ctx context.Context, s *StepDef) (iter.Seq[string], error) {
 		if depfile == "" {
 			return func(yield func(string) bool) {}, nil
 		}
-		df := s.globals.path.MaybeFromWD(ctx, depfile)
+		df := recorded.depfile
 		if s.edge.Binding("generator") != "" {
 			// e.g. rule gn.
 			// generator runs locally, so believe a local file
@@ -1122,6 +1160,12 @@ func checkInputDep(globals *globals, edge *ninjautil.Edge, checkOutputs bool, de
 
 // Handle runs a handler for the cmd.
 func (s *StepDef) Handle(ctx context.Context, cmd *execute.Cmd) error {
+	return s.handle(ctx, cmd, s.ExpandedInputs)
+}
+
+// handle runs a handler for the cmd, which gets the expanded inputs of
+// the step from expandedInputs.
+func (s *StepDef) handle(ctx context.Context, cmd *execute.Cmd, expandedInputs func(context.Context) []string) error {
 	handler := s.rule.Handler
 	if handler == "" {
 		return nil
@@ -1129,7 +1173,7 @@ func (s *StepDef) Handle(ctx context.Context, cmd *execute.Cmd) error {
 	err := s.globals.buildConfig.Handle(ctx, handler, s.globals.path, cmd, func() []string {
 		// expand here if handler calls cmd.expand_inputs().
 		// if handler is not set, expand later by depsExpandInput in build/builder.go
-		inputs := s.ExpandedInputs(ctx)
+		inputs := expandedInputs(ctx)
 		clog.Infof(ctx, "cmd.expandedInputs %d", len(inputs))
 		return inputs
 	})

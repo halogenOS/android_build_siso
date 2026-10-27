@@ -105,10 +105,19 @@ type HashFS struct {
 	// records missing outputs to make hashfs non-clean when missing
 	// outputs exists, so trigger rebuilds b/374179435
 	missingOutputs sync.Map
+
+	// base describes the base build of Option.BaseStateFile.
+	base *BaseState
 }
 
 // New creates a HashFS.
 func New(ctx context.Context, opt Option) (*HashFS, error) {
+	if opt.BaseStateFile != "" && opt.StateFile == "" {
+		return nil, fmt.Errorf("base fs state %s needs an own fs state", opt.BaseStateFile)
+	}
+	if opt.BaseStateFile != "" && !filepath.IsAbs(opt.OutputDir) {
+		return nil, fmt.Errorf("base fs state %s needs an absolute output dir, not %q", opt.BaseStateFile, opt.OutputDir)
+	}
 	if opt.OutputLocal == nil {
 		opt.OutputLocal = func(context.Context, string) bool { return false }
 	}
@@ -155,7 +164,16 @@ func New(ctx context.Context, opt Option) (*HashFS, error) {
 		if fsys.loadErr == nil {
 			reconciled = loadJournal(ctx, journalFile, fstate)
 		}
-		if err := fsys.SetState(ctx, fstate); err != nil {
+		setState := fstate
+		if opt.BaseStateFile != "" {
+			base, err := Load(ctx, Option{StateFile: opt.BaseStateFile})
+			if err != nil {
+				return nil, fmt.Errorf("failed to load base fs state %s: %w", opt.BaseStateFile, err)
+			}
+			fsys.base = newBaseState(base)
+			setState = mergeBaseState(fstate, base, opt.OutputDir)
+		}
+		if err := fsys.SetState(ctx, setState); err != nil {
 			return nil, err
 		}
 		if reconciled {
@@ -179,6 +197,12 @@ func New(ctx context.Context, opt Option) (*HashFS, error) {
 	}
 	go fsys.digester.start(ctx)
 	return fsys, nil
+}
+
+// Base returns what HashFS knows of the base build of
+// Option.BaseStateFile, or nil without a base build.
+func (hfs *HashFS) Base() *BaseState {
+	return hfs.base
 }
 
 // LoadErr returns load error.

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -180,36 +181,52 @@ func readPathRecord(ctx context.Context, buf []byte, size int, numDepsLogPaths i
 	return pathname, nil
 }
 
+// errNotDepsLog is an error when a file is not a ninja deps log of the
+// version that siso writes.
+var errNotDepsLog = errors.New("not a ninja deps log")
+
 // NewDepsLog reads or creates a new deps log.
 // If there are read errors, returns a truncated deps log.
 func NewDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
 	if fname == "" {
 		return nil, errors.New("no ninja_deps")
 	}
-	depsLog := &DepsLog{
+	depsLog, err := ReadDepsLog(ctx, fname)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		clog.Infof(ctx, "ninja_deps %s doesn't exist: %v", fname, err)
+	case errors.Is(err, errNotDepsLog):
+		clog.Warningf(ctx, "ninja_deps %s error: %v", fname, err)
+	default:
+		return depsLog, err
+	}
+	createNewDepsLogFile(ctx, fname)
+	return emptyDepsLog(fname), nil
+}
+
+func emptyDepsLog(fname string) *DepsLog {
+	return &DepsLog{
 		fname:    fname,
 		rPathIdx: make(map[string]int),
 		pathIdx:  make(map[string]int),
 	}
+}
+
+// ReadDepsLog reads the deps log in fname without writing to it.
+// It fails when fname is missing or isn't a ninja deps log.
+// If there are read errors in its records, returns a truncated deps log.
+func ReadDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
+	depsLog := emptyDepsLog(fname)
 	fbuf, err := os.ReadFile(fname)
-	if os.IsNotExist(err) {
-		clog.Infof(ctx, "ninja_deps %s doesn't exist: %v", fname, err)
-		createNewDepsLogFile(ctx, fname)
-		return depsLog, nil
-	}
 	if err != nil {
 		return nil, err
 	}
 	f := bytes.NewReader(fbuf)
 	if err = verifySignature(ctx, f); err != nil {
-		clog.Warningf(ctx, "ninja_deps %s error: %v", fname, err)
-		createNewDepsLogFile(ctx, fname)
-		return depsLog, nil
+		return nil, fmt.Errorf("%w: %w", errNotDepsLog, err)
 	}
 	if err = verifyVersion(ctx, f); err != nil {
-		clog.Warningf(ctx, "ninja_deps %s error: %v", fname, err)
-		createNewDepsLogFile(ctx, fname)
-		return depsLog, nil
+		return nil, fmt.Errorf("%w: %w", errNotDepsLog, err)
 	}
 	var offset int64
 	// TODO(ukai): this reflects original ninja impl, may not be optimal

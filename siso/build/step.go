@@ -55,6 +55,12 @@ type StepDef interface {
 	// Binding returns binding value.
 	Binding(string) string
 
+	// RefersTo returns the first of variables, names of Ninja
+	// variables, that the command or the rspfile content of the step
+	// refers to, directly or through the bindings and variables that
+	// they refer to, and whether they refer to one.
+	RefersTo(variables []string) (string, bool, error)
+
 	// Depfile returns exec-root relative depfile path, or empty if not set.
 	Depfile(context.Context) string
 
@@ -130,6 +136,18 @@ type StepDef interface {
 
 	// RuleFix returns required fix for the rule of the step.
 	RuleFix(ctx context.Context, inadds, outadds []string) []byte
+
+	// Relocate returns the step with its outputs, depfile and
+	// rspfile moved by r to the delta dir of a delta build, and with
+	// text as its command and rspfile content.
+	Relocate(r *Relocation, text RelocatedText) StepDef
+}
+
+// isPhonyOutput reports whether def is a phony_output step: a step that
+// runs its command on every build, and whose outputs are names that its
+// command does not write.
+func isPhonyOutput(def StepDef) bool {
+	return def.Binding("phony_output") != ""
 }
 
 // Edge contains StepDef and the dependency targets of the edge.
@@ -537,7 +555,7 @@ func newCmd(ctx context.Context, b *Builder, stepDef StepDef, stepManifest *step
 		// non relocatable request. disable canonicalize dir.
 		cmd.CanonicalizeDir = false
 	}
-	if stepDef.Binding("phony_output") != "" {
+	if isPhonyOutput(stepDef) {
 		clog.Infof(ctx, "phony_output: no outputs by cmd")
 		cmd.Outputs = nil
 	}

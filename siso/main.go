@@ -56,9 +56,14 @@ var (
 )
 
 const versionID = "v1.5.8"
-// The suffix tells callers that this siso keeps absolute build outputs outside
-// the exec root.
-const versionStr = "siso " + versionID + "+absolute-outputs"
+
+// The suffixes show callers that this siso writes absolute build outputs
+// outside the exec root, that it runs delta builds of the steps that refer
+// to the delta variables on the state of a base build, and builds that prepare
+// them (-delta_variables, -delta_base_dir, -delta_dir, -delta_targets), and
+// that its delta builds copy the whole parent directory of an output whose
+// step also writes undeclared files there (-delta_whole_dir_output).
+const versionStr = "siso " + versionID + "+absolute-outputs+delta-variables+delta-whole-dir-outputs"
 
 func main() {
 	// Wraps sisoMain() because os.Exit() doesn't wait defers.

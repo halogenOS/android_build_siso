@@ -48,8 +48,10 @@ type globals struct {
 	// node id -> string
 	targetPaths []string
 
-	// deps path id -> *depsPath
-	depsPaths []atomic.Pointer[depsPath]
+	// deps is where steps read their recorded deps: depsLog, or the
+	// deps log of the base build in a delta build. relocatedDeps is
+	// where the relocated steps of a delta build read theirs: depsLog.
+	deps, relocatedDeps depsSource
 
 	// node id -> edgeRuleHolder that produces the output
 	edgeRules []edgeRuleHolder
@@ -218,7 +220,8 @@ func NewGraph(ctx context.Context, fname string, nstate *ninjautil.State, config
 			buildConfig:    config,
 			stepConfig:     stepConfig,
 			targetPaths:    make([]string, nstate.NumNodes()),
-			depsPaths:      make([]atomic.Pointer[depsPath], depsLog.NumPaths()),
+			deps:           newDepsSource(depsLog),
+			relocatedDeps:  newDepsSource(depsLog),
 			edgeRules:      make([]edgeRuleHolder, nstate.NumNodes()),
 			phony:          make(map[string]bool),
 			caseSensitives: make(map[string][]string),
@@ -228,6 +231,26 @@ func NewGraph(ctx context.Context, fname string, nstate *ninjautil.State, config
 	}
 	graph.initGlobals(ctx)
 	return graph
+}
+
+// depsSource is a deps log with the cache of its paths by path id.
+type depsSource struct {
+	log   *DepsLog
+	paths []atomic.Pointer[depsPath]
+}
+
+func newDepsSource(log *DepsLog) depsSource {
+	return depsSource{
+		log:   log,
+		paths: make([]atomic.Pointer[depsPath], log.NumPaths()),
+	}
+}
+
+// SetBaseDepsLog makes the steps that are not relocated read their
+// recorded deps from base, the deps log of the base build of a delta
+// build.
+func (g *Graph) SetBaseDepsLog(base *DepsLog) {
+	g.globals.deps = newDepsSource(base)
 }
 
 // StateDir returns state dir.
@@ -277,7 +300,8 @@ func (g *Graph) reset(ctx context.Context) {
 	g.visited = make(map[*ninjautil.Edge]*build.Edge)
 	g.globals.depsLog.Reset()
 	g.globals.targetPaths = make([]string, g.globals.nstate.NumNodes())
-	g.globals.depsPaths = make([]atomic.Pointer[depsPath], g.globals.depsLog.NumPaths())
+	g.globals.deps = newDepsSource(g.globals.deps.log)
+	g.globals.relocatedDeps = newDepsSource(g.globals.depsLog)
 	g.globals.edgeRules = make([]edgeRuleHolder, g.globals.nstate.NumNodes())
 	g.globals.phony = make(map[string]bool)
 	g.globals.caseSensitives = make(map[string][]string)

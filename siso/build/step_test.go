@@ -42,6 +42,7 @@ func (f fakeStepDef) Binding(b string) string {
 	}
 	return ""
 }
+func (fakeStepDef) RefersTo([]string) (string, bool, error) { return "", false, nil }
 
 func (f fakeStepDef) Depfile(context.Context) string { return "" }
 func (f fakeStepDef) Rspfile(context.Context) string { return "" }
@@ -90,6 +91,7 @@ func (fakeStepDef) RecordDeps(context.Context, string, time.Time, digest.Digest,
 	return false, nil
 }
 func (fakeStepDef) RuleFix(context.Context, []string, []string) []byte { return nil }
+func (f fakeStepDef) Relocate(*Relocation, RelocatedText) StepDef      { return f }
 
 func TestStepSpanName(t *testing.T) {
 	for _, tc := range []struct {

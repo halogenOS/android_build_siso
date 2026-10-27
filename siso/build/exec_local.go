@@ -321,7 +321,7 @@ func (b *Builder) checkLocalOutputs(ctx context.Context, step *Step) error {
 	if result.GetExitCode() != 0 {
 		return nil
 	}
-	if step.def.Binding("phony_output") != "" {
+	if isPhonyOutput(step.def) {
 		clog.Infof(ctx, "phony_output. no check output files %q", step.cmd.Outputs)
 		return nil
 	}

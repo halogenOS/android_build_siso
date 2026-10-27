@@ -138,6 +138,11 @@ func (b *Builder) runStep(ctx context.Context, step *Step) (err error) {
 	b.progressStepStarted(step)
 	defer b.progressStepFinished(step)
 
+	err = b.selector.prepareStep(ctx, step)
+	if err != nil {
+		return fmt.Errorf("could not prepare %s to run: %w", step, err)
+	}
+
 	step.setPhase(stepHandler)
 	exited, err := b.handleStep(ctx, step)
 	if err != nil {

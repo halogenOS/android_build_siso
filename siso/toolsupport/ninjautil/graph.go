@@ -99,36 +99,30 @@ func (e *edgeEnv) Lookup(key string) string {
 }
 
 func (e *edgeEnv) lookup(buf *bytes.Buffer, key string) ([]byte, error) {
+	val, ok := e.binding(key)
+	if !ok {
+		return nil, nil
+	}
+	return evaluate(e, buf, val)
+}
+
+// binding returns the value of the binding key of the edge before its
+// evaluation: from the build statement, the rule or the file scope.
+func (e *edgeEnv) binding(key string) (evalString, bool) {
 	val, ok := e.edge.env.lookupVar(e.edge.pos, []byte(key))
 	if ok {
-		s, err := evaluate(e, buf, val)
-		if err != nil {
-			return nil, err
-		}
-		return s, nil
+		return val, true
 	}
 	// rule may be in parent scope
 	val, ok = e.edge.rule.lookupVar(-1, []byte(key))
 	if ok {
 		val.pos = e.edge.pos
-		s, err := evaluate(e, buf, val)
-		if err != nil {
-			return nil, err
-		}
-		return s, nil
+		return val, true
 	}
 	if e.edge.scope == nil {
-		return nil, nil
+		return evalString{}, false
 	}
-	val, ok = e.edge.scope.lookupVar(e.edge.pos, []byte(key))
-	if ok {
-		s, err := evaluate(e, buf, val)
-		if err != nil {
-			return nil, err
-		}
-		return s, nil
-	}
-	return nil, nil
+	return e.edge.scope.lookupVar(e.edge.pos, []byte(key))
 }
 
 func (e *edgeEnv) lookupVar(pos int, key []byte) (evalString, bool) {
@@ -189,21 +183,33 @@ const unitSeparator = "\x1f"
 
 // CmdHash returns command hash of the edge.
 func (e *Edge) CmdHash() []byte {
-	buf := cmdhashBuf.Get().(*bytes.Buffer)
+	cmdBuf := cmdhashBuf.Get().(*bytes.Buffer)
+	rspBuf := cmdhashBuf.Get().(*bytes.Buffer)
 	defer func() {
-		buf.Reset()
-		cmdhashBuf.Put(buf)
+		for _, buf := range []*bytes.Buffer{cmdBuf, rspBuf} {
+			buf.Reset()
+			cmdhashBuf.Put(buf)
+		}
 	}()
 
-	h := sha256.New()
 	env := edgeEnv{edge: e, shellEscape: true}
-	cmdline, err := env.lookup(buf, "command")
-	if err == nil {
-		h.Write(cmdline)
+	cmdline, err := env.lookup(cmdBuf, "command")
+	if err != nil {
+		cmdline = nil
 	}
-	buf.Reset()
-	rspfileContent, err := env.lookup(buf, "rspfile_content")
-	if err == nil && len(rspfileContent) > 0 {
+	rspfileContent, err := env.lookup(rspBuf, "rspfile_content")
+	if err != nil {
+		rspfileContent = nil
+	}
+	return CmdHash(cmdline, rspfileContent)
+}
+
+// CmdHash returns the command hash of a command line with the content
+// of its rspfile.
+func CmdHash(cmdline, rspfileContent []byte) []byte {
+	h := sha256.New()
+	h.Write(cmdline)
+	if len(rspfileContent) > 0 {
 		h.Write([]byte(unitSeparator))
 		h.Write(rspfileContent)
 	}
@@ -225,6 +231,54 @@ func (e *Edge) BindingBool(name string) bool {
 func (e *Edge) UnescapedBinding(name string) string {
 	env := edgeEnv{edge: e, shellEscape: false}
 	return env.Lookup(name)
+}
+
+// RefersTo returns the first of variables that the evaluation of the
+// binding name of the edge looks up, in the binding itself or in the
+// bindings and variables that it refers to, and whether it looks up one.
+func (e *Edge) RefersTo(name string, variables []string) (string, bool, error) {
+	env := &edgeEnv{edge: e}
+	val, ok := env.binding(name)
+	if !ok {
+		return "", false, nil
+	}
+	refs := &variableReferences{evalEnv: env, variables: variables}
+	buf := lookupBuf.Get().(*bytes.Buffer)
+	defer func() {
+		buf.Reset()
+		lookupBuf.Put(buf)
+	}()
+	_, err := evaluate(refs, buf, val)
+	if err != nil {
+		return "", false, fmt.Errorf("could not evaluate the binding %s: %w", name, err)
+	}
+	return refs.first, refs.found, nil
+}
+
+// variableReferences is an evaluation environment that records the first
+// lookup of one of variables while it evaluates. The paths of $in,
+// $in_newline and $out evaluate to nothing, as they refer to no variable.
+type variableReferences struct {
+	evalEnv
+	variables []string
+	first     string
+	found     bool
+}
+
+func (r *variableReferences) lookupVar(pos int, name []byte) (evalString, bool) {
+	if !r.found {
+		for _, variable := range r.variables {
+			if string(name) == variable {
+				r.first, r.found = variable, true
+				break
+			}
+		}
+	}
+	switch string(name) {
+	case "in", "in_newline", "out":
+		return evalString{}, true
+	}
+	return r.evalEnv.lookupVar(pos, name)
 }
 
 func (e *Edge) rawBinding(name []byte) ([]byte, bool) {

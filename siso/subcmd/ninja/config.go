@@ -115,6 +115,17 @@ type NinjaFlags struct {
 
 	stateDir string
 
+	deltaBaseDir string
+	deltaDir     string
+	// deltaVariables are the variables given to -delta_variables, and
+	// deltaTargets are the targets given to -delta_targets. Each is nil
+	// when its flag is not set.
+	deltaVariables *build.DeltaVariables
+	deltaTargets   *build.DeltaTargets
+	// deltaWholeDirOutputs are the outputs given to
+	// -delta_whole_dir_output.
+	deltaWholeDirOutputs build.DeltaWholeDirOutputs
+
 	logDir             string
 	frontendFile       string
 	failureSummaryFile string
@@ -216,6 +227,26 @@ func (c *Command) SetFlags(flagSet *flag.FlagSet) {
 	flagSet.StringVar(&c.depsLogFile, "deps_log", ".siso_deps", "deps log filename (relative to -C, -state_dir)")
 
 	flagSet.StringVar(&c.stateDir, "state_dir", "", "state directory (relative to -C) [default: same dir as build.ninja]")
+
+	flagSet.StringVar(&c.deltaBaseDir, "delta_base_dir", "", "run a delta build on the state of the build in this dir: run only the steps whose command or rspfile content refers to one of -delta_variables and the steps that read an output of such a step, and fail before any step runs if another step that the targets need is not current in that build (relative to -C)")
+	flagSet.StringVar(&c.deltaDir, "delta_dir", "", "dir that receives the outputs of the steps run by a delta build, at their paths relative to -delta_base_dir (relative to -C)")
+	flagSet.Func("delta_variables", "comma-separated names of the top-level Ninja variables that a delta build sets to other values than the base build it continues from, for -delta_base_dir and -delta_targets", func(value string) error {
+		variables, err := build.ParseDeltaVariables(value)
+		if err != nil {
+			return err
+		}
+		c.deltaVariables = &variables
+		return nil
+	})
+	flagSet.Func("delta_whole_dir_output", "an output of a step that also writes undeclared files into the parent directory of the output. A delta build that copies the output from -delta_base_dir copies that whole directory. Repeat the flag for each output (relative to -C)", c.deltaWholeDirOutputs.Add)
+	flagSet.Func("delta_targets", "comma-separated targets of a later delta build with -delta_variables, or empty for the default targets: build also every step that they need and that is outside its delta", func(value string) error {
+		targets, err := build.ParseDeltaTargets(value)
+		if err != nil {
+			return err
+		}
+		c.deltaTargets = &targets
+		return nil
+	})
 
 	flagSet.StringVar(&c.logDir, "log_dir", "", "log directory (relative to -C) [default: same dir as build.ninja]")
 
@@ -390,6 +421,84 @@ func (c *Command) resolveFlags() error {
 	return nil
 }
 
+// resolveDeltaMode checks the delta flags, and returns the part that the
+// build takes in delta builds as they request, or nil without them.
+func (c *Command) resolveDeltaMode(buildPath *build.Path) (build.DeltaMode, error) {
+	switch {
+	case (c.deltaBaseDir == "") != (c.deltaDir == ""):
+		return nil, flagError{err: errors.New("-delta_base_dir and -delta_dir must be set together")}
+	case c.deltaBaseDir == "" && !c.deltaWholeDirOutputs.Empty():
+		return nil, flagError{err: errors.New("-delta_whole_dir_output needs -delta_base_dir")}
+	case c.deltaBaseDir != "" && c.deltaTargets != nil:
+		return nil, flagError{err: errors.New("-delta_targets can't be used with -delta_base_dir")}
+	case c.deltaBaseDir == "" && c.deltaTargets == nil:
+		if c.deltaVariables != nil {
+			return nil, flagError{err: errors.New("-delta_variables needs -delta_base_dir or -delta_targets")}
+		}
+		return nil, nil
+	case c.deltaVariables == nil:
+		return nil, flagError{err: errors.New("-delta_base_dir and -delta_targets need -delta_variables")}
+	case c.prepare:
+		return nil, flagError{err: errors.New("-prepare can't be used with -delta_base_dir or -delta_targets")}
+	}
+	// a clean state does not show whether the base build changed, or
+	// whether the build built the steps that the delta targets need.
+	c.fastNop = false
+	if c.deltaTargets != nil {
+		return build.NewDeltaPreparationOptions(*c.deltaTargets, *c.deltaVariables), nil
+	}
+	delta, err := c.initDelta(buildPath)
+	if err != nil {
+		return nil, err
+	}
+	return delta, nil
+}
+
+// initDelta returns the options of the delta build that -delta_base_dir
+// and -delta_dir request, checks that the state and the logs of the build
+// are outside the base dir, and makes the state of the build continue
+// from the state of the base build.
+func (c *Command) initDelta(buildPath *build.Path) (*build.DeltaOptions, error) {
+	switch {
+	case c.clobber:
+		return nil, flagError{err: errors.New("-clobber can't be used with -delta_base_dir")}
+	case c.cleandead:
+		return nil, flagError{err: errors.New("cleandead can't be used with -delta_base_dir")}
+	case c.fsopt.StateFile == "" || filepath.IsAbs(c.fsopt.StateFile) || filepath.IsAbs(c.depsLogFile):
+		return nil, flagError{err: errors.New("-fs_state and -deps_log must be names relative to the state dir with -delta_base_dir")}
+	}
+	baseDir, err := buildPath.FromWD(filepath.Clean(c.deltaBaseDir))
+	if err != nil {
+		return nil, flagError{err: fmt.Errorf("-delta_base_dir %s: %w", c.deltaBaseDir, err)}
+	}
+	dir, err := buildPath.FromWD(filepath.Clean(c.deltaDir))
+	if err != nil {
+		return nil, flagError{err: fmt.Errorf("-delta_dir %s: %w", c.deltaDir, err)}
+	}
+	delta, err := build.NewDeltaOptions(buildPath, baseDir, dir, *c.deltaVariables, c.deltaWholeDirOutputs)
+	if err != nil {
+		return nil, flagError{err: err}
+	}
+	for _, written := range []struct {
+		name, dir string
+	}{
+		{name: "state dir (-state_dir, or the dir of -f)", dir: c.stateDir},
+		{name: "log dir (-log_dir, or the dir of -f)", dir: c.logDir},
+	} {
+		dir, err := buildPath.FromWD(filepath.Clean(written.dir))
+		if err != nil {
+			return nil, flagError{err: fmt.Errorf("%s %s: %w", written.name, written.dir, err)}
+		}
+		err = delta.CheckWriteDir(dir)
+		if err != nil {
+			return nil, flagError{err: fmt.Errorf("%s %s: %w", written.name, written.dir, err)}
+		}
+	}
+	c.fsopt.BaseStateFile = filepath.Join(c.deltaBaseDir, c.fsopt.StateFile)
+	c.fsopt.OutputDir = buildPath.AbsFromWD(filepath.Clean(c.deltaDir))
+	return delta, nil
+}
+
 func (c *Command) enableOfflineMode(ctx context.Context) {
 	ui.Default.Warningf("%s", ui.SGR(ui.Red, "offline mode\n"))
 	clog.Warningf(ctx, "offline mode")
@@ -484,6 +593,7 @@ func (c *Command) initBuildOpts(ctx context.Context, projectID string, buildPath
 		KeepDepfile:           c.debugMode.Keepdepfile,
 		Limits:                limits,
 		UploadBuildNinjaFiles: c.enableBuildNinjaFilesUpload,
+		Delta:                 c.deltaMode,
 	}
 }
 

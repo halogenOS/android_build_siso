@@ -35,6 +35,47 @@
   * **Ninja:** Doesn't have `phony_output`. But, Android's forked Ninja has a patch for the rule variable. See also [here](https://android.googlesource.com/platform/external/ninja/+/2ddc376cc3c5531db80899ce757861fac7a531b9/doc/manual.asciidoc#819)
   * **Siso:** Supports the variable for Android builds.
 
+## Supports `path_files` build statement variable
+
+  * **Ninja:** Doesn't have `path_files`.
+  * **Siso:** A delta build (`-delta_base_dir`, `-delta_dir`) reads `path_files`
+      as a space-separated list of input files that contain build paths, spelled
+      as paths on a build statement, such as a manifest from which a tool reads
+      what to run. For a step in the delta, it writes each listed file into the
+      delta dir with the paths of the files of the delta spelled there, and the
+      step reads it there. It fails when a step in the delta writes a listed
+      file. Other builds ignore the variable.
+
+## Delta builds
+
+  * **Ninja:** Doesn't have delta builds.
+  * **Siso:** `-delta_variables` lists top-level Ninja variables that a later
+      build sets to other values. The build fails when the Ninja file does not
+      define one of them. A step is in the delta when its command or rspfile
+      content refers to one of them, directly or through other bindings, or
+      when it reads an output of a step in the delta. The files that a step
+      reads are its inputs and its recorded deps, or also its order-only
+      inputs while it has no recorded deps.
+      * A delta build (`-delta_base_dir`, `-delta_dir`) continues from the
+        state of the build in the base dir, runs only the steps in the delta
+        and writes their outputs into the delta dir. Every other step that the
+        targets need has to be current in the base build. When one is not, the
+        delta build fails before any step runs. It lists the first step of each
+        chain that the base build has to build, with the reason, and the steps
+        whose commands differ from the completed base build for a value that
+        is not a delta variable.
+      * A step in the delta whose command moves a path above a file from the
+        base build reads that file in the delta dir, and the delta build
+        copies the file there for the run. Each `-delta_whole_dir_output`
+        names an output of a step that also writes undeclared files into the
+        parent directory of the output, such as a step that extracts an
+        archive next to its output. When the delta build copies such an
+        output, it also copies every file and symlink in that directory. It
+        first deletes what an earlier delta build left at the place of the
+        directory in the delta dir, except what the steps in the delta write.
+      * `-delta_targets` makes a build also build every step outside the delta
+        that the targets of the later delta build need.
+
 ## Concurrent builds for the same build directory
 
   * **Ninja:** Allows multiple build invocations to run for the same build

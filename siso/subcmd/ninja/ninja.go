@@ -68,6 +68,10 @@ type Command struct {
 
 	sisoInfoLog string // abs or relative to logDir
 	startDir    string
+
+	// deltaMode is the part that the build takes in delta builds, as
+	// the delta flags request, or nil without them.
+	deltaMode build.DeltaMode
 }
 
 func (*Command) Name() string {
@@ -172,6 +176,10 @@ func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock fu
 		return nil, nil, nil, err
 	}
 
+	c.deltaMode, err = c.resolveDeltaMode(buildPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	if c.stateDir != "." && c.fsopt.StateFile != "" {
 		c.fsopt.StateFile = filepath.Join(c.stateDir, c.fsopt.StateFile)
 	}
@@ -404,7 +412,7 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 		return stats, err
 	}
 
-	var eg, reeg errgroup.Group
+	var eg, reeg, baseEg errgroup.Group
 	var localDepsLog *ninjabuild.DepsLog
 	eg.Go(func() error {
 		depsLog, err := initDepsLog(ctx, c.stateDir, c.depsLogFile)
@@ -414,6 +422,14 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 		localDepsLog = depsLog
 		return nil
 	})
+	var baseDepsLog *ninjabuild.DepsLog
+	if c.deltaMode != nil && c.deltaMode.ContinuesBaseBuild() {
+		baseEg.Go(func() error {
+			var err error
+			baseDepsLog, err = ninjabuild.ReadDepsLog(ctx, filepath.Join(c.deltaBaseDir, c.depsLogFile))
+			return err
+		})
+	}
 
 	var reapiClient *reapi.Client
 	if err := c.reopt.CheckValid(); err == nil {
@@ -508,6 +524,10 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	if localDepsLog != nil {
 		defer localDepsLog.Close()
 	}
+	err = baseEg.Wait()
+	if err != nil {
+		return stats, err
+	}
 	// TODO(b/286501388): init concurrently for .siso_config/.siso_filegroups, build.ninja.
 	if c.fsopt.KeepTainted {
 		tainted := hashFS.TaintedFiles()
@@ -539,8 +559,17 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 		return stats, err
 	}
 	spin.Stop(nil)
+	if c.deltaVariables != nil {
+		err = c.deltaVariables.CheckDefined(nstate.HasBinding)
+		if err != nil {
+			return stats, err
+		}
+	}
 
 	graph := ninjabuild.NewGraph(ctx, c.fname, nstate, config, buildPath, hashFS, stepConfig, localDepsLog)
+	if baseDepsLog != nil {
+		graph.SetBaseDepsLog(baseDepsLog)
+	}
 
 	// Set last failure targets if necessary, and remove the last failed targets file unconditionally.
 	if c.fastLastFailure && !c.clobber {
@@ -591,12 +620,7 @@ func (c *Command) postRun(ctx context.Context, stats build.Stats, runErr error) 
 			ui.Default.Errorf("%v\n", runErr)
 		} else if errBuild, ok := errors.AsType[ninjabuild.BuildError](runErr); ok {
 			if errTarget, ok := errors.AsType[build.TargetError](errBuild.Err); ok {
-				msgPrefix := "Schedule Failure"
-				if ui.IsTerminal() {
-					dur = ui.SGR(ui.Bold, dur)
-					msgPrefix = ui.SGR(ui.BackgroundRed, msgPrefix)
-				}
-				ui.Default.Errorf("\n%6s %s: %v\n", dur, msgPrefix, errTarget)
+				printScheduleFailure(dur, errTarget)
 				if len(errTarget.Suggests) > 0 {
 					var sb strings.Builder
 					fmt.Fprintf(&sb, "Did you mean:")
@@ -609,12 +633,12 @@ func (c *Command) postRun(ctx context.Context, stats build.Stats, runErr error) 
 				return subcommands.ExitFailure
 			}
 			if errMissingSource, ok := errors.AsType[build.MissingSourceError](errBuild.Err); ok {
-				msgPrefix := "Schedule Failure"
-				if ui.IsTerminal() {
-					dur = ui.SGR(ui.Bold, dur)
-					msgPrefix = ui.SGR(ui.BackgroundRed, msgPrefix)
-				}
-				ui.Default.Errorf("\n%6s %s: %v\n", dur, msgPrefix, errMissingSource)
+				printScheduleFailure(dur, errMissingSource)
+				return subcommands.ExitFailure
+			}
+			if errNeedsBase, ok := errors.AsType[build.NeedsBaseBuildError](errBuild.Err); ok {
+				printScheduleFailure(dur, errNeedsBase)
+				ui.Default.Warningf("see %s for the reasons\n", c.logFilename(c.explainFile, c.startDir))
 				return subcommands.ExitFailure
 			}
 			msgPrefix := "Build Failure"
@@ -659,6 +683,17 @@ func (c *Command) postRun(ctx context.Context, stats build.Stats, runErr error) 
 	ui.Default.Infof("%6s %s: %d steps - %.02f/s\n", dur, msgPrefix, stats.Done-stats.Skipped, sps)
 	return subcommands.ExitSuccess
 
+}
+
+// printScheduleFailure prints err, the error that stopped the build while
+// it was scheduled, after dur.
+func printScheduleFailure(dur string, err error) {
+	msgPrefix := "Schedule Failure"
+	if ui.IsTerminal() {
+		dur = ui.SGR(ui.Bold, dur)
+		msgPrefix = ui.SGR(ui.BackgroundRed, msgPrefix)
+	}
+	ui.Default.Errorf("\n%6s %s: %v\n", dur, msgPrefix, err)
 }
 
 func (c *Command) saveFailedTargetsAndCommand(ctx context.Context, err error, targets []string) {

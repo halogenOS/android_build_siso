@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -63,6 +64,15 @@ type Option struct {
 	KeepTainted bool // keep manually modified generated file
 
 	DeferDigest bool // defer digest calculation to speed up nop build.
+
+	// BaseStateFile is the state file of a base build that this build
+	// continues from. HashFS reads it and never writes it. Its entries
+	// replace the own entries of files outside OutputDir.
+	BaseStateFile string
+	// OutputDir is the absolute path of the only directory in which
+	// HashFS changes files on the disk while it sets the state.
+	// It is required with BaseStateFile.
+	OutputDir string
 
 	MinFlushTimeout time.Duration // minimum timeout to flush operation (>= 10s)
 
@@ -205,6 +215,107 @@ func Load(ctx context.Context, opts Option) (*pb.State, error) {
 	return state, nil
 }
 
+// BaseState describes the base build for HashFS to continue from: the
+// files recorded in the state of the base build and whether its last run
+// completed.
+type BaseState struct {
+	// files are the sorted full paths of the files in the state.
+	files     []string
+	completed bool
+}
+
+func newBaseState(state *pb.State) *BaseState {
+	files := make([]string, len(state.Entries))
+	for i, ent := range state.Entries {
+		files[i] = ent.Name
+	}
+	slices.Sort(files)
+	return &BaseState{
+		files:     files,
+		completed: state.BuildTargets != nil,
+	}
+}
+
+// Records reports whether the state of the base build records the file
+// at the full path name.
+func (b *BaseState) Records(name string) bool {
+	_, found := slices.BinarySearch(b.files, name)
+	return found
+}
+
+// FilesIn returns the full paths of the files in the state of the base
+// build that lie below dir, a full path.
+func (b *BaseState) FilesIn(dir string) []string {
+	prefix := dir + "/"
+	start, _ := slices.BinarySearch(b.files, prefix)
+	end := start
+	for end < len(b.files) && strings.HasPrefix(b.files[end], prefix) {
+		end++
+	}
+	return b.files[start:end]
+}
+
+// RecordsFilesIn reports whether the state of the base build records a
+// file below dir, a full path.
+func (b *BaseState) RecordsFilesIn(dir string) bool {
+	prefix := dir + "/"
+	i, _ := slices.BinarySearch(b.files, prefix)
+	return i < len(b.files) && strings.HasPrefix(b.files[i], prefix)
+}
+
+// Completed reports whether the last run of the base build finished a
+// build without error. The state of a failed, dry or prepare run has no
+// build targets.
+func (b *BaseState) Completed() bool {
+	return b.completed
+}
+
+// mergeBaseState returns the state of a build that continues from base,
+// the state of another build. The own state describes the files in
+// outputDir, and base describes the rest. The merged state has no
+// fsmonitor token, as base was not checked against it.
+func mergeBaseState(own, base *pb.State, outputDir string) *pb.State {
+	fromOwn := func(name string) bool {
+		return InDir(name, outputDir)
+	}
+	entryName := func(ent *pb.Entry) string { return ent.Name }
+	fileName := func(name string) string { return name }
+
+	entries := pickStateItems(base.Entries, own.Entries, entryName, fromOwn)
+	slices.SortFunc(entries, func(a, b *pb.Entry) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return &pb.State{
+		Entries:        entries,
+		BuildTargets:   own.BuildTargets,
+		MissingOutputs: pickStateItems(base.MissingOutputs, own.MissingOutputs, fileName, fromOwn),
+		MissingDigests: pickStateItems(base.MissingDigests, own.MissingDigests, fileName, fromOwn),
+	}
+}
+
+// pickStateItems returns the items of own whose file fromOwn assigns
+// to the own state, and the other items of base.
+func pickStateItems[T any](base, own []T, fileOf func(T) string, fromOwn func(string) bool) []T {
+	var items []T
+	for _, item := range base {
+		if !fromOwn(fileOf(item)) {
+			items = append(items, item)
+		}
+	}
+	for _, item := range own {
+		if fromOwn(fileOf(item)) {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+// InDir reports whether name is dir or lies below dir.
+func InDir(name, dir string) bool {
+	rel, err := filepath.Rel(dir, name)
+	return err == nil && filepath.IsLocal(rel)
+}
+
 type entryStateType int
 
 const (
@@ -277,6 +388,9 @@ type initialEntryStates struct {
 	osfs        *osfs.OSFS
 
 	keepTainted bool
+
+	// outputDir is the only directory to change files in, if set.
+	outputDir string
 
 	// counters
 	neq         atomic.Int64
@@ -547,6 +661,10 @@ func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi 
 		data, err := localDigest(ctx, src, es.ent.Name)
 		if err == nil && data.Digest() == es.e.d {
 			es.et = entryEqLocal
+			if !ies.mayChangeOnDisk(es.ent.Name) {
+				clog.Infof(ctx, "use state mtime %q %v, mtime on disk %v", es.ent.Name, es.e.mtime, fi.ModTime())
+				return true
+			}
 			err = ies.osfs.Chtimes(ctx, es.ent.Name, time.Now(), es.e.mtime)
 			clog.Infof(ctx, "reconcile mtime %q %v -> %v: %v", es.ent.Name, fi.ModTime(), es.e.mtime, err)
 		} else {
@@ -626,6 +744,12 @@ func (ies *initialEntryStates) handleAfterLocal(ctx context.Context, es *entrySt
 		ies.ninvalidate.Add(1)
 		return nil
 	}
+	if !ies.mayChangeOnDisk(es.ent.Name) {
+		// A stale local file is still on disk, so the entry is dropped.
+		es.ftype = ""
+		ies.ninvalidate.Add(1)
+		return nil
+	}
 	// local file would be stale.
 	// TODO: flush instead of removing local?
 	err := os.Remove(es.ent.Name)
@@ -637,6 +761,12 @@ func (ies *initialEntryStates) handleAfterLocal(ctx context.Context, es *entrySt
 	}
 	// keep remote entry
 	return nil
+}
+
+// mayChangeOnDisk reports whether setting the state may change the file
+// name on the disk.
+func (ies *initialEntryStates) mayChangeOnDisk(name string) bool {
+	return ies.outputDir == "" || InDir(name, ies.outputDir)
 }
 
 // clean reports whether state is clean or not.
@@ -749,6 +879,7 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 	initial.dataSource = hfs.opt.DataSource
 	initial.osfs = hfs.OS
 	initial.keepTainted = hfs.opt.KeepTainted
+	initial.outputDir = hfs.opt.OutputDir
 
 	initial.prepare(ctx, state)
 

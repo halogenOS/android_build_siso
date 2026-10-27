@@ -149,6 +149,10 @@ type Options struct {
 
 	// LastFailureTargets is a list of targets that failed in the previous build.
 	LastFailureTargets []string
+
+	// Delta is the part that the build takes in delta builds, if set:
+	// a delta build on a base build, or a build that prepares one.
+	Delta DeltaMode
 }
 
 // Builder is a builder.
@@ -253,6 +257,9 @@ type Builder struct {
 	rebuildManifest string
 
 	lastFailureTargets map[string]struct{}
+
+	// selector selects the steps that the build runs.
+	selector stepSelector
 }
 
 // New creates new builder.
@@ -401,6 +408,10 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 	for _, t := range opts.LastFailureTargets {
 		b.lastFailureTargets[t] = struct{}{}
 	}
+	b.selector = allSteps{}
+	if opts.Delta != nil {
+		b.selector = opts.Delta.newSelector(ctx, b)
+	}
 	if opts.Limits.StartLocal > 0 {
 		b.startLocalCounter.Store(int32(opts.Limits.StartLocal))
 	}
@@ -544,6 +555,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		HashFS:       b.hashFS,
 		Prepare:      b.prepare,
 		KnownWeights: knownTargetWeights,
+		Selector:     b.selector,
 	}
 	sched := newScheduler(ctx, schedOpts)
 	err = schedule(ctx, sched, b.graph, args...)
@@ -551,6 +563,13 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		if b.failureSummaryWriter != nil {
 			fmt.Fprintf(b.failureSummaryWriter, "%v\n", err)
 		}
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, b.selector.afterSteps())
+	}()
+	err = b.selector.beforeSteps(ctx)
+	if err != nil {
 		return err
 	}
 	b.plan = sched.plan
@@ -1092,7 +1111,7 @@ func (b *Builder) outputs(ctx context.Context, step *Step) error {
 	defer span.Close(nil)
 
 	outputs := step.cmd.Outputs
-	if step.def.Binding("phony_output") != "" {
+	if isPhonyOutput(step.def) {
 		clog.Infof(ctx, "phony_output. no check output files %q", outputs)
 		return nil
 	}

@@ -394,6 +394,13 @@ func (s *State) Binding(name string) string {
 	return string(value)
 }
 
+// HasBinding reports whether the top level of the manifest defines the
+// binding name.
+func (s *State) HasBinding(name string) bool {
+	_, ok := s.scope.lookupVar(-1, []byte(name))
+	return ok
+}
+
 // Filenames returns files parsed by the parser (e.g. build.ninja and its subninja etc.)
 func (s *State) Filenames() []string {
 	return s.filenames

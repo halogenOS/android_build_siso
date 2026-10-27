@@ -51,6 +51,16 @@ func initNinjaLogWriter(bopts *build.Options, builddir string) error {
 	if bopts.NinjaLogWriter != nil {
 		return nil
 	}
+	if bopts.Delta != nil {
+		dir, err := bopts.Path.FromWD(filepath.Clean(builddir))
+		if err != nil {
+			return fmt.Errorf("could not resolve builddir %q: %w", builddir, err)
+		}
+		err = bopts.Delta.CheckWriteDir(dir)
+		if err != nil {
+			return fmt.Errorf("builddir %q: %w", builddir, err)
+		}
+	}
 	if builddir != "" {
 		err := os.MkdirAll(builddir, 0755)
 		if err != nil {
@@ -181,6 +191,11 @@ func Run(ctx context.Context, graph *Graph, bopts build.Options, targets []strin
 }
 
 func rebuildManifest(ctx context.Context, graph *Graph, bopts build.Options) error {
+	if bopts.Delta != nil && bopts.Delta.ContinuesBaseBuild() {
+		// regenerating the manifest is a step of the base build.
+		clog.Infof(ctx, "don't rebuild manifest in delta build")
+		return nil
+	}
 	_, err := graph.Targets(ctx, graph.Filename())
 	if err != nil {
 		clog.Warningf(ctx, "don't rebuild manifest: no target for %s: %v", graph.Filename(), err)
@@ -191,6 +206,8 @@ func rebuildManifest(ctx context.Context, graph *Graph, bopts build.Options) err
 	mfbopts.Clobber = false
 	mfbopts.Prepare = false
 	mfbopts.RebuildManifest = graph.Filename()
+	// the build of the manifest prepares no delta build.
+	mfbopts.Delta = nil
 	mfb, err := build.New(ctx, graph, mfbopts)
 	if err != nil {
 		return err

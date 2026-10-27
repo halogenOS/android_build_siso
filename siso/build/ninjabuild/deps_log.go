@@ -106,43 +106,74 @@ type DepsLog struct {
 // If there are read errors, returns a truncated deps log.
 func NewDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
 	started := time.Now()
-	d, err := newDepsLog(ctx, fname)
-	if errors.Is(err, errBrokenDepsLog) {
-		createNewDepsLogFile(ctx, fname)
-		d, err = newDepsLog(ctx, fname)
-	}
-	if err == nil {
-		err = d.recompactIfNeeded(ctx)
-		if err != nil {
-			clog.Warningf(ctx, "failed to recompact deps log: %v", err)
-			return nil, err
+	d, err := openDepsLog(ctx, fname, func() (*depsLog, error) {
+		d, err := newDepsLog(ctx, fname)
+		if errors.Is(err, errBrokenDepsLog) {
+			createNewDepsLogFile(ctx, fname)
+			d, err = newDepsLog(ctx, fname)
 		}
-		clog.Infof(ctx, "use new deps_log %s in %s", fname, time.Since(started))
+		return d, err
+	}, func() (*ninjautil.DepsLog, error) {
+		// TODO: use new deps log if it doesn't exist.
+		return ninjautil.NewDepsLog(ctx, fname)
+	})
+	if err != nil {
+		return nil, err
+	}
+	err = d.recompactIfNeeded(ctx)
+	if err != nil {
+		clog.Warningf(ctx, "failed to recompact deps log: %v", err)
+		return nil, err
+	}
+	clog.Infof(ctx, "use deps_log %s in %s", fname, time.Since(started))
+	return d, nil
+}
+
+// ReadDepsLog reads the deps log in fname without writing to it.
+// It fails when fname is missing or broken.
+func ReadDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
+	d, err := openDepsLog(ctx, fname, func() (*depsLog, error) {
+		return newDepsLog(ctx, fname)
+	}, func() (*ninjautil.DepsLog, error) {
+		return ninjautil.ReadDepsLog(ctx, fname)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("could not read deps log %s: %w", fname, err)
+	}
+	return d, nil
+}
+
+// openDepsLog opens fname as a siso deps log with openSiso, or as a
+// ninja deps log with openLegacy when openSiso fails.
+func openDepsLog(ctx context.Context, fname string, openSiso func() (*depsLog, error), openLegacy func() (*ninjautil.DepsLog, error)) (*DepsLog, error) {
+	d, err := openSiso()
+	if err == nil {
 		return &DepsLog{
 			fname:   fname,
 			depsLog: d,
 		}, nil
 	}
 	clog.Infof(ctx, "fallback to legacy deps_log: %v", err)
-	// TODO: use new deps log if it doesn't exist.
-
 	// fallback to ninja compat deps log.
-	legacy, err := ninjautil.NewDepsLog(ctx, fname)
+	legacy, err := openLegacy()
 	if err != nil {
 		return nil, err
 	}
-	if legacy.NeedsRecompact() {
-		err = legacy.Recompact(ctx)
-		if err != nil {
-			clog.Warningf(ctx, "failed to recompact deps log: %v", err)
-			return nil, err
-		}
-	}
-	clog.Infof(ctx, "use legacy deps_log %s in %s", fname, time.Since(started))
 	return &DepsLog{
 		fname:  fname,
 		legacy: legacy,
 	}, nil
+}
+
+// recompactIfNeeded recompacts the deps log if its format asks for it.
+func (d *DepsLog) recompactIfNeeded(ctx context.Context) error {
+	if d.depsLog != nil {
+		return d.depsLog.recompactIfNeeded(ctx)
+	}
+	if !d.legacy.NeedsRecompact() {
+		return nil
+	}
+	return d.legacy.Recompact(ctx)
 }
 
 // Reset resets deps log, so recorded entries is available for RetrievePaths/IDs.
