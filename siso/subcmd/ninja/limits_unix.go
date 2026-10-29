@@ -24,15 +24,7 @@ func (c *Command) checkResourceLimits(ctx context.Context, limits build.Limits) 
 		clog.Warningf(ctx, "failed to get rlimit: %v", err)
 		return
 	}
-	nfile := uint64(limits.Local) * 8 // 8 fds per proc?
-	switch {
-	case c.offline:
-	case c.remoteJobs > 0:
-		// reproxy grpc client+server, scandeps server client+server
-		nfile += uint64(c.remoteJobs) * 4
-	default:
-		nfile += uint64(limits.Remote) * 4
-	}
+	nfile := uint64(limits.MaxLocal())*build.FilesPerLocalStep + c.remoteFiles(limits)
 	clog.Infof(ctx, "rlimit.nofile=%d,%d required=%d?", lim.Cur, lim.Max, nfile)
 	if lim.Cur < nfile {
 		ui.Default.PrintLines(ui.SGR(ui.Yellow, fmt.Sprintf("WARNING: too low file limit=%d. would fail with too many open files\n", lim.Cur)))

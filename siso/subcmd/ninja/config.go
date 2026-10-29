@@ -125,6 +125,9 @@ type NinjaFlags struct {
 	// deltaWholeDirOutputs are the outputs given to
 	// -delta_whole_dir_output.
 	deltaWholeDirOutputs build.DeltaWholeDirOutputs
+	// deltaInputTime is the value of -delta_input_time, or nil when the
+	// flag is not set.
+	deltaInputTime *build.DeltaInputTime
 
 	logDir             string
 	frontendFile       string
@@ -215,7 +218,7 @@ func (c *Command) SetFlags(flagSet *flag.FlagSet) {
 
 	flagSet.IntVar(&c.ninjaJobs, "j", -1, "not supported. use -remote_jobs and -local_jobs instead")
 	flagSet.IntVar(&c.ninjaLoadLimit, "l", -1, "not supported.")
-	flagSet.IntVar(&c.localJobs, "local_jobs", 0, "run N local jobs in parallel. when the value is no positive, the default will be computed based on # of CPUs.")
+	flagSet.IntVar(&c.localJobs, "local_jobs", 0, "run N local jobs in parallel. when the value is no positive, siso starts with # of CPUs and sizes the local jobs while it builds, from spare CPUs and free memory.")
 	flagSet.IntVar(&c.remoteJobs, "remote_jobs", 0, "run N remote jobs in parallel. when the value is no positive, the default will be computed based on # of CPUs.")
 	flagSet.StringVar(&c.fname, "f", "build.ninja", "input build manifest filename (relative to -C)")
 
@@ -236,6 +239,14 @@ func (c *Command) SetFlags(flagSet *flag.FlagSet) {
 			return err
 		}
 		c.deltaVariables = &variables
+		return nil
+	})
+	flagSet.Func("delta_input_time", "name:layout of a delta variable: set it to the newest modification time, in UTC, of the files that steps of the delta read and none of them writes, formatted with layout, a layout of Go time.Format that contains the time to the second. Needs -delta_base_dir.", func(value string) error {
+		inputTime, err := build.ParseDeltaInputTime(value)
+		if err != nil {
+			return err
+		}
+		c.deltaInputTime = &inputTime
 		return nil
 	})
 	flagSet.Func("delta_whole_dir_output", "an output of a step that also writes undeclared files into the parent directory of the output. A delta build that copies the output from -delta_base_dir copies that whole directory. Repeat the flag for each output (relative to -C)", c.deltaWholeDirOutputs.Add)
@@ -429,6 +440,8 @@ func (c *Command) resolveDeltaMode(buildPath *build.Path) (build.DeltaMode, erro
 		return nil, flagError{err: errors.New("-delta_base_dir and -delta_dir must be set together")}
 	case c.deltaBaseDir == "" && !c.deltaWholeDirOutputs.Empty():
 		return nil, flagError{err: errors.New("-delta_whole_dir_output needs -delta_base_dir")}
+	case c.deltaBaseDir == "" && c.deltaInputTime != nil:
+		return nil, flagError{err: errors.New("-delta_input_time needs -delta_base_dir")}
 	case c.deltaBaseDir != "" && c.deltaTargets != nil:
 		return nil, flagError{err: errors.New("-delta_targets can't be used with -delta_base_dir")}
 	case c.deltaBaseDir == "" && c.deltaTargets == nil:
@@ -475,7 +488,13 @@ func (c *Command) initDelta(buildPath *build.Path) (*build.DeltaOptions, error) 
 	if err != nil {
 		return nil, flagError{err: fmt.Errorf("-delta_dir %s: %w", c.deltaDir, err)}
 	}
-	delta, err := build.NewDeltaOptions(buildPath, baseDir, dir, *c.deltaVariables, c.deltaWholeDirOutputs)
+	delta, err := build.NewDeltaOptions(buildPath, build.DeltaConfig{
+		BaseDir:         baseDir,
+		Dir:             dir,
+		Variables:       *c.deltaVariables,
+		WholeDirOutputs: c.deltaWholeDirOutputs,
+		InputTime:       c.deltaInputTime,
+	})
 	if err != nil {
 		return nil, flagError{err: err}
 	}

@@ -73,6 +73,17 @@
         output, it also copies every file and symlink in that directory. It
         first deletes what an earlier delta build left at the place of the
         directory in the delta dir, except what the steps in the delta write.
+      * `-delta_input_time=name:layout` makes a delta build set the delta
+        variable `name`, before it evaluates the commands, to the newest
+        modification time of the files that the steps in the delta read and
+        that none of them writes, in UTC and formatted with `layout`, a layout
+        of Go `time.Format` that contains the time to the second. Here the
+        files that a step reads are its inputs and its recorded deps, or only
+        its inputs while it has no recorded deps. Order-only inputs never
+        count. siso prints the value and the file it comes from, the one whose
+        name sorts first when several files are the newest. When the steps
+        read no such file, the variable is unchanged. The flag needs
+        `-delta_base_dir`.
       * `-delta_targets` makes a build also build every step outside the delta
         that the targets of the later delta build need.
 

@@ -62,8 +62,10 @@ const versionID = "v1.5.8"
 // to the delta variables on the state of a base build, and builds that prepare
 // them (-delta_variables, -delta_base_dir, -delta_dir, -delta_targets), and
 // that its delta builds copy the whole parent directory of an output whose
-// step also writes undeclared files there (-delta_whole_dir_output).
-const versionStr = "siso " + versionID + "+absolute-outputs+delta-variables+delta-whole-dir-outputs"
+// step also writes undeclared files there (-delta_whole_dir_output), and set
+// a delta variable to the newest time of the inputs of the delta
+// (-delta_input_time).
+const versionStr = "siso " + versionID + "+absolute-outputs+delta-variables+delta-whole-dir-outputs+delta-input-time"
 
 func main() {
 	// Wraps sisoMain() because os.Exit() doesn't wait defers.

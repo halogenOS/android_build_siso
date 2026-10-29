@@ -1,0 +1,488 @@
+// SPDX-FileCopyrightText: The halogenOS Project
+// SPDX-License-Identifier: BSD-3-Clause
+
+package build
+
+import (
+	"context"
+	"errors"
+	"math"
+	"sync"
+
+	"go.chromium.org/build/siso/machineresources"
+	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/runtimex"
+	"go.chromium.org/build/siso/stepcgroup"
+	"go.chromium.org/build/siso/sync/semaphore"
+)
+
+// localSlotSizer sizes the local slots of a build while it runs, and the
+// Ninja pools with them.
+//
+// It measures over windows that end when as many local steps have finished
+// as there were local slots at the start of the window, so each window
+// covers the time in which every slot was used about once. At the end of a
+// window, it sets the number of slots at which the CPU demand fills the
+// CPUs that the build may use.
+//
+// Each step runs in a cgroup of its own, which reports the most memory the
+// step used. Each time a step finishes, and each time the kernel reports
+// that memory reached a cgroup limit, it limits the slots to the steps that
+// fit in the free memory, by the memory that steps of each Ninja rule used
+// before. Where steps cannot run in cgroups of their own, the slots do not
+// grow above the start count.
+type localSlotSizer struct {
+	reader     *machineresources.Reader
+	most       int // the most local slots a build may reach
+	initial    int // local slots at the start of a build
+	local      *semaphore.Prioritized
+	cgroupRoot *stepcgroup.Root // see LocalSizing
+
+	mu    sync.Mutex
+	pools []sizedPool
+	// count is the number of local slots that the CPU measurements ask
+	// for. Free memory may limit the capacities of the semaphores below.
+	count int
+	// reservedThreads are the blocking threads reserved for the slots
+	// of count.
+	reservedThreads int
+	memory          stepMemory
+	// cgroups are the cgroups the steps run in. It is nil when steps
+	// cannot run in cgroups of their own.
+	cgroups *stepcgroup.Pool
+	// window is the start of the current window. It is nil when the
+	// reads at its start failed.
+	window *slotWindow
+	// finished is the number of local steps that finished in the
+	// current window.
+	finished int
+	// lastReadFailed is whether the last read of the kernel state failed.
+	lastReadFailed bool
+
+	events   *machineresources.MemoryEvents
+	watching sync.WaitGroup
+}
+
+// sizedPool is a Ninja pool, whose slots follow the local slots.
+type sizedPool struct {
+	slots *semaphore.Prioritized
+	depth int // as declared in the Ninja file
+}
+
+// slotsFor returns the slots of the pool for local slots. Ninja never runs
+// more steps of a pool than the default parallelism.
+func (p sizedPool) slotsFor(local int) int {
+	return min(p.depth, local)
+}
+
+// slotWindow is the state at the start of a window.
+type slotWindow struct {
+	cpu   machineresources.CPUSample
+	usage semaphore.Usage
+	// size is the number of finished local steps that ends the window.
+	size int
+}
+
+// slotMeasurement is what one window measured.
+type slotMeasurement struct {
+	count  int     // local slots that the CPU measurements asked for
+	held   float64 // average number of held slots
+	queued float64 // average number of steps waiting for a slot
+	demand float64 // see machineresources.Reader.CPUDemand
+}
+
+func newLocalSlotSizer(local *semaphore.Prioritized, sizing LocalSizing) *localSlotSizer {
+	return &localSlotSizer{
+		reader:     sizing.reader,
+		most:       sizing.most,
+		initial:    local.Capacity(),
+		local:      local,
+		cgroupRoot: sizing.cgroupRoot,
+	}
+}
+
+// start starts sizing the local slots and pools for one build.
+func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pools = pools
+	s.count = s.initial
+	s.memory = newStepMemory()
+	if s.cgroupRoot != nil {
+		cgroups, err := s.cgroupRoot.OpenPool()
+		if err != nil {
+			clog.Warningf(ctx, "local slots are at most %d, as the memory of each step cannot be measured: %v", s.initial, err)
+		}
+		s.cgroups = cgroups
+	}
+	s.reservedThreads = runtimex.ReserveBlockingThreads(s.blockingThreads(s.count))
+	s.startWindow(ctx)
+	events, err := s.reader.OpenMemoryEvents()
+	switch {
+	case errors.Is(err, machineresources.ErrNoMemoryLimit):
+	case err != nil:
+		clog.Warningf(ctx, "local slots follow the free memory only when steps finish: %v", err)
+	default:
+		s.events = events
+		s.watching.Go(func() {
+			s.watchMemory(ctx)
+		})
+	}
+	clog.Infof(ctx, "local slots start at %d, sized up to %d from %.1f CPUs and the free memory", s.count, s.most, s.reader.CPUs())
+}
+
+// stop stops sizing and returns the reserved threads.
+func (s *localSlotSizer) stop(ctx context.Context) {
+	if s.events != nil {
+		if err := s.events.Interrupt(); err != nil {
+			clog.Warningf(ctx, "local slots: %v", err)
+		}
+		s.watching.Wait()
+		if err := s.events.Close(); err != nil {
+			clog.Warningf(ctx, "local slots: could not close the memory events: %v", err)
+		}
+		s.events = nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	runtimex.ReleaseBlockingThreads(s.reservedThreads)
+	s.reservedThreads = 0
+	if s.cgroups != nil {
+		if err := s.cgroups.Close(); err != nil {
+			clog.Warningf(ctx, "local slots: could not remove the cgroups of the steps: %v", err)
+		}
+		s.cgroups = nil
+	}
+}
+
+// watchMemory limits the slots to the free memory each time the kernel
+// reports a memory event, until stop interrupts it.
+func (s *localSlotSizer) watchMemory(ctx context.Context) {
+	for {
+		err := s.events.Wait()
+		if errors.Is(err, machineresources.ErrInterrupted) {
+			return
+		}
+		if err != nil {
+			clog.Warningf(ctx, "local slots follow the free memory only when steps finish: %v", err)
+			return
+		}
+		s.mu.Lock()
+		s.followMemory(ctx)
+		s.mu.Unlock()
+	}
+}
+
+// slotTicket follows one step from the moment it waits for a slot of sema
+// until it finished or stopped waiting.
+type slotTicket struct {
+	sizer     *localSlotSizer
+	sema      *semaphore.Prioritized
+	rule      string
+	state     ticketState
+	committed machineresources.Bytes // estimate committed while it runs
+	cgroup    *stepcgroup.Cgroup
+	// first is whether the step runs first of its rule, as the rule has
+	// no estimate.
+	first bool
+}
+
+type ticketState int
+
+const (
+	ticketWaiting ticketState = iota
+	ticketRunning
+	ticketDone
+)
+
+// queue records a step of rule that waits for a slot of sema. Call leave on
+// the returned ticket once the step no longer waits or runs.
+func (s *localSlotSizer) queue(sema *semaphore.Prioritized, rule string) *slotTicket {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.memory.queued(rule)
+	return &slotTicket{sizer: s, sema: sema, rule: rule}
+}
+
+// awaitEstimate waits until the step may wait for a slot: at once when its
+// rule has an estimate, or when steps run without cgroups of their own, and
+// otherwise once a step of the rule that runs first finished.
+func (t *slotTicket) awaitEstimate(ctx context.Context) error {
+	s := t.sizer
+	for {
+		s.mu.Lock()
+		if s.cgroups == nil {
+			s.mu.Unlock()
+			return nil
+		}
+		done, first := s.memory.firstStepOf(t.rule)
+		t.first = first
+		s.mu.Unlock()
+		if done == nil {
+			return nil
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+}
+
+// start records that the step got a slot, and returns the cgroup to run
+// it in, or nil when steps run in the cgroup of siso.
+func (t *slotTicket) start(ctx context.Context) *stepcgroup.Cgroup {
+	s := t.sizer
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t.state = ticketRunning
+	t.committed = s.memory.started(t.rule)
+	if s.cgroups == nil {
+		return nil
+	}
+	cgroup, err := s.cgroups.Take()
+	if err != nil {
+		clog.Warningf(ctx, "local slots: step runs without a cgroup of its own: %v", err)
+		return nil
+	}
+	t.cgroup = cgroup
+	return cgroup
+}
+
+// finish records that the step finished. It must be called before the
+// step releases the slot.
+func (t *slotTicket) finish(ctx context.Context) {
+	s := t.sizer
+	var peak machineresources.Bytes
+	if t.cgroup != nil {
+		var err error
+		peak, err = t.cgroup.Peak()
+		if err != nil {
+			clog.Warningf(ctx, "local slots: %v", err)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t.state = ticketDone
+	if t.cgroup != nil {
+		s.cgroups.Put(t.cgroup)
+		t.cgroup = nil
+	}
+	s.memory.finished(t.rule, t.committed, peak)
+	if t.first {
+		s.memory.firstStepDone(t.rule)
+		t.first = false
+	}
+	if t.sema == s.local {
+		s.finished++
+		if s.finished >= s.windowSize() {
+			s.endWindow(ctx)
+			return
+		}
+	}
+	s.followMemory(ctx)
+}
+
+// leave records that a step stopped waiting without getting a slot. It
+// does nothing for a step that got a slot.
+func (t *slotTicket) leave() {
+	s := t.sizer
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t.state == ticketWaiting {
+		s.memory.left(t.rule)
+	}
+	if t.first {
+		s.memory.firstStepDone(t.rule)
+		t.first = false
+	}
+	t.state = ticketDone
+}
+
+// windowSize returns the number of finished local steps that ends the
+// current window.
+func (s *localSlotSizer) windowSize() int {
+	if s.window == nil {
+		return s.local.Capacity()
+	}
+	return s.window.size
+}
+
+// startWindow starts a window with the state read now.
+func (s *localSlotSizer) startWindow(ctx context.Context) {
+	s.finished = 0
+	s.window = nil
+	cpu, err := s.reader.ReadCPU()
+	if err != nil {
+		s.readFailed(ctx, err)
+		return
+	}
+	s.lastReadFailed = false
+	s.window = &slotWindow{cpu: cpu, usage: s.local.Usage(), size: max(1, s.local.Capacity())}
+}
+
+// endWindow measures the window that ends now, sizes the slots from it and
+// starts the next window.
+func (s *localSlotSizer) endWindow(ctx context.Context) {
+	cpu, err := s.reader.ReadCPU()
+	if err != nil {
+		s.readFailed(ctx, err)
+		s.startWindow(ctx)
+		return
+	}
+	s.lastReadFailed = false
+	usage := s.local.Usage()
+	if start := s.window; start != nil {
+		elapsed := usage.At.Sub(start.usage.At).Seconds()
+		demand, measured := s.reader.CPUDemand(start.cpu, cpu)
+		if measured && elapsed > 0 {
+			s.fitToCPU(ctx, slotMeasurement{
+				count:  s.count,
+				held:   (usage.HeldSlots - start.usage.HeldSlots).Seconds() / elapsed,
+				queued: (usage.Queued - start.usage.Queued).Seconds() / elapsed,
+				demand: demand,
+			})
+		}
+	}
+	s.followMemory(ctx)
+	s.finished = 0
+	s.window = &slotWindow{cpu: cpu, usage: usage, size: max(1, s.local.Capacity())}
+}
+
+// fitToCPU sets count from the measurement of a window.
+func (s *localSlotSizer) fitToCPU(ctx context.Context, now slotMeasurement) {
+	fitted := s.reserveThreadsFor(max(1, min(slotsForCPU(now), s.most)))
+	if fitted == s.count {
+		return
+	}
+	clog.Infof(ctx, "local slots %d -> %d: %.1f held, %.1f waiting, CPU demand %.2f",
+		s.count, fitted, now.held, now.queued, now.demand)
+	s.count = fitted
+}
+
+// slotsForCPU returns the number of local slots at which the CPU demand
+// would fill the CPUs, expecting the demand to change in proportion to the
+// held slots. Above full CPUs, it removes slots. Below, it adds slots only
+// when steps waited for one, up to the held slots and the steps that waited
+// on average.
+func slotsForCPU(now slotMeasurement) int {
+	if now.held <= 0 {
+		return now.count
+	}
+	if now.demand > 1 {
+		return int(math.Floor(now.held / now.demand))
+	}
+	if now.queued <= 0 {
+		return now.count
+	}
+	// Steps wait for a slot also when memory limits the capacity below
+	// count, so only the steps that held or waited for a slot ask for
+	// more.
+	wanted := now.held + math.Ceil(now.queued)
+	if now.demand > 0 {
+		wanted = min(wanted, math.Floor(now.held/now.demand))
+	}
+	return int(max(float64(now.count), wanted))
+}
+
+// followMemory sets the capacities of the semaphores to count, or lower
+// where fewer steps fit in the free memory. While no step has finished, and
+// where steps cannot run in cgroups of their own, no capacity grows above
+// the start count.
+func (s *localSlotSizer) followMemory(ctx context.Context) {
+	newSteps, measured, err := s.stepsFittingMemory()
+	if err != nil {
+		s.readFailed(ctx, err)
+		return
+	}
+	s.lastReadFailed = false
+	previous := s.local.Capacity()
+	if !measured {
+		s.setCapacities(func(slots int, _ *semaphore.Prioritized) int {
+			return min(slots, s.initial)
+		})
+	} else {
+		// The semaphores start steps from the same free memory, so each
+		// of them gets an equal part of the steps that fit.
+		share := newSteps / (1 + len(s.pools))
+		s.setCapacities(func(slots int, sema *semaphore.Prioritized) int {
+			return min(slots, max(1, sema.NumServs()+share))
+		})
+	}
+	if capacity := s.local.Capacity(); capacity != previous {
+		clog.Infof(ctx, "local slots %d -> %d of %d: %d steps fit in free memory, largest step %d MiB",
+			previous, capacity, s.count, newSteps, s.memory.largest.MiB())
+	}
+}
+
+// stepsFittingMemory returns how many more steps fit in free memory, and
+// false when that cannot be measured.
+func (s *localSlotSizer) stepsFittingMemory() (int, bool, error) {
+	if s.cgroups == nil {
+		return 0, false, nil
+	}
+	free, err := s.reader.ReadFreeMemory()
+	if err != nil {
+		return 0, false, err
+	}
+	used, err := s.cgroups.Used()
+	if err != nil {
+		return 0, false, err
+	}
+	granted := s.local.NumServs()
+	for _, p := range s.pools {
+		granted += p.slots.NumServs()
+	}
+	newSteps, measured := s.memory.newSteps(free, used, granted)
+	return newSteps, measured, nil
+}
+
+// setCapacities sets the capacity of the local semaphore and of the pools
+// to what limit returns from their slots for count.
+func (s *localSlotSizer) setCapacities(limit func(slots int, sema *semaphore.Prioritized) int) {
+	s.local.SetCapacity(limit(s.count, s.local))
+	for _, p := range s.pools {
+		p.slots.SetCapacity(limit(p.slotsFor(s.count), p.slots))
+	}
+}
+
+// readFailed skips the decision that needed a failed read. After a second
+// failure with no successful read in between, it returns every semaphore
+// to its start count.
+func (s *localSlotSizer) readFailed(ctx context.Context, err error) {
+	if !s.lastReadFailed {
+		s.lastReadFailed = true
+		clog.Warningf(ctx, "local slots are %d for now: %v", s.count, err)
+		return
+	}
+	clog.Warningf(ctx, "local slots return to %d: %v", s.initial, err)
+	s.count = s.reserveThreadsFor(s.initial)
+	s.setCapacities(func(slots int, _ *semaphore.Prioritized) int { return slots })
+}
+
+// reserveThreadsFor reserves the blocking threads for count local slots
+// and returns count, or the most slots above the current count that the
+// threads it could reserve allow. It returns threads it no longer needs.
+func (s *localSlotSizer) reserveThreadsFor(count int) int {
+	if missing := s.blockingThreads(count) - s.reservedThreads; missing > 0 {
+		s.reservedThreads += runtimex.ReserveBlockingThreads(missing)
+	}
+	for count > s.count && s.blockingThreads(count) > s.reservedThreads {
+		count--
+	}
+	if spare := s.reservedThreads - s.blockingThreads(count); spare > 0 {
+		runtimex.ReleaseBlockingThreads(spare)
+		s.reservedThreads -= spare
+	}
+	return count
+}
+
+// blockingThreads returns the threads that steps in count local slots and
+// in the pools that follow them block.
+func (s *localSlotSizer) blockingThreads(count int) int {
+	threads := count
+	for _, p := range s.pools {
+		threads += p.slotsFor(count)
+	}
+	return threads
+}

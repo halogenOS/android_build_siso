@@ -63,7 +63,15 @@ e.g. limit the local/remote concurrencies to 10/100 respectively.
 - `preproc`: maximum number of concurrent preprocesses.
 - `scandeps`: maximum number of concurrent scandeps.
 - `local`: maximum number of concurrent local executions.
-      same with `--local_jobs`
+      same with `--local_jobs`. Without it, Siso sizes the local
+      executions while it builds, from spare CPUs and free memory.
+      They grow above the CPU count only when each step gets a cgroup
+      for itself. Siso puts these cgroups into a systemd unit with
+      `Delegate=yes` where it is the only process of the unit, or where
+      `DelegateSubgroup=` starts every process in a cgroup below the
+      unit. Elsewhere Siso asks systemd at start for a scope with
+      `Delegate=yes` in the slice of its unit, unless the cgroup it
+      leaves limits memory, CPU time or tasks.
 - `fastlocal`: maximum number of local executions when local is idle
       even if step is remote executable.
 - `startlocal`: maximum initial steps to run locally

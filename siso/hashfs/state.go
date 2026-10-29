@@ -36,6 +36,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi/digest"
 	"go.chromium.org/build/siso/runtimex"
+	"go.chromium.org/build/siso/sync/throughput"
 	"go.chromium.org/build/siso/toolsupport/artfsutil"
 	"go.chromium.org/build/siso/toolsupport/cogutil"
 )
@@ -376,6 +377,9 @@ type entryState struct {
 // initialEntryStates initializes file entries from *pb.State and local disk.
 type initialEntryStates struct {
 	alloc []entryState
+	// dirs are the directories of the entries, set by updateFromDisk.
+	// It is empty when every entry was checked by its full path.
+	dirs *checkedDirs
 
 	missingDigests []string // missing digests in *pb.State
 	missingOutputs []string // missing outputs in *pb.State
@@ -434,23 +438,12 @@ func (ies *initialEntryStates) prepare(ctx context.Context, state *pb.State) {
 // and returns previouslyGeneratedFiles and taintedFiles.
 func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]string, []string, error) {
 	started := time.Now()
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.SetLimit(runtimex.NumCPU())
-	for i := range ies.alloc {
-		eg.Go(func() error {
-			if i%1000 == 0 {
-				select {
-				case <-ctx.Done():
-					err := context.Cause(ctx)
-					return err
-				default:
-				}
-			}
-			es := &ies.alloc[i]
-			return ies.updateEntryFromDisk(ctx, es)
-		})
-	}
-	err := eg.Wait()
+	check := ies.newDirCheck()
+	ies.dirs = check.dirs
+	checks := check.dirs.nameChecks(ies.alloc)
+	workers, err := throughput.Run(ctx, "update from disk", len(checks), func(ctx context.Context, i int) error {
+		return check.run(ctx, checks[i])
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -464,14 +457,26 @@ func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]string, []
 			taintedFiles = append(taintedFiles, es.ent.Name)
 		}
 	}
-	clog.Infof(ctx, "update from disk %s", time.Since(started))
+	clog.Infof(ctx, "update from disk %s: checks=%d dirs=%d, checked by full path after a failed open: dirs=%d entries=%d", time.Since(started), len(checks), len(check.dirs.list), check.fallbacks.dirs.Load(), check.fallbacks.entries.Load())
+	clog.Infof(ctx, "update from disk workers=%d", workers)
 	return previouslyGeneratedFiles, taintedFiles, nil
 
 }
 
-// updateEntryFromDisk updates entry in es from *pb.Entry and local disk.
-func (ies *initialEntryStates) updateEntryFromDisk(ctx context.Context, es *entryState) error {
-	fi, err := ies.fsm.FileInfo(ctx, es.ent)
+// newDirCheck returns the check of the entries of the state, grouped
+// by directory when fsm can check names relative to an open directory.
+func (ies *initialEntryStates) newDirCheck() *dirCheck {
+	c := &dirCheck{dirs: &checkedDirs{}, fsm: ies.fsm, update: ies.updateEntry}
+	if di, ok := ies.fsm.(dirInfoer); ok {
+		c.di = di
+		c.dirs = groupByDir(ies.alloc)
+	}
+	return c
+}
+
+// updateEntry updates entry in es from *pb.Entry and fi and err, the
+// result of lstat of the file on local disk.
+func (ies *initialEntryStates) updateEntry(ctx context.Context, es *entryState, fi fs.FileInfo, err error) error {
 	if errors.Is(err, fs.ErrNotExist) {
 		ies.initNotExist(ctx, es)
 		return nil
@@ -496,9 +501,7 @@ func (ies *initialEntryStates) updateEntryFromDisk(ctx context.Context, es *entr
 			return nil
 		}
 	case "file":
-		if !ies.initFile(ctx, es, fi) {
-			return nil
-		}
+		ies.initFile(ctx, es, fi)
 	}
 	return ies.handleModTime(ctx, es, fi)
 }
@@ -651,7 +654,7 @@ func (ies *initialEntryStates) initSymlink(ctx context.Context, es *entryState) 
 }
 
 // initFile initializes as a file.
-func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi fs.FileInfo) bool {
+func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi fs.FileInfo) {
 	if es.prevGenerated && es.et != entryEqLocal && !ies.dirty.Load() {
 		// mtime differ for generated file?
 		// check digest is the same and fix mtime if it matches.
@@ -663,7 +666,7 @@ func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi 
 			es.et = entryEqLocal
 			if !ies.mayChangeOnDisk(es.ent.Name) {
 				clog.Infof(ctx, "use state mtime %q %v, mtime on disk %v", es.ent.Name, es.e.mtime, fi.ModTime())
-				return true
+				return
 			}
 			err = ies.osfs.Chtimes(ctx, es.ent.Name, time.Now(), es.e.mtime)
 			clog.Infof(ctx, "reconcile mtime %q %v -> %v: %v", es.ent.Name, fi.ModTime(), es.e.mtime, err)
@@ -671,7 +674,6 @@ func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi 
 			clog.Warningf(ctx, "failed to reconcile mtime %q digest %s(stat) != %s(local) err: %v", es.ent.Name, es.e.d, data.Digest(), err)
 		}
 	}
-	return true
 }
 
 // handleModTime handles modtime difference between *pb.Entry and fi (local disk).
@@ -775,24 +777,40 @@ func (ies *initialEntryStates) clean() bool {
 	return ies.nnew.Load() == 0 && ies.nnotexist.Load() == 0 && ies.nfail.Load() == 0 && ies.ninvalidate.Load() == 0 && len(ies.missingOutputs) == 0 && len(ies.missingDigests) == 0
 }
 
-// storeDirs stores dir entries in hfs.
+// storeDirs stores dir entries and the plain directories found by the
+// check in hfs, one level of the tree at a time. A directory is then in
+// hfs before anything in it is stored, so storing finds the directory
+// in memory instead of looking it up on the disk.
 func (ies *initialEntryStates) storeDirs(ctx context.Context, hfs *HashFS) error {
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.SetLimit(runtimex.NumCPU())
+	var levels dirLevels
 	for i := range ies.alloc {
 		es := &ies.alloc[i]
-		if es.ftype != "dir" {
-			continue
+		if es.ftype == "dir" {
+			levels.add(storedDir{name: es.ent.Name, e: &es.e})
 		}
-		eg.Go(func() error {
-			_, err := hfs.directory.store(ctx, es.ent.Name, &es.e)
-			if err != nil {
-				return fmt.Errorf("failed to store dir %q: %w", es.ent.Name, err)
-			}
-			return nil
-		})
 	}
-	return eg.Wait()
+	for _, d := range ies.dirs.plainDirs(ies.alloc) {
+		if e, ok := newPlainDirEntry(d.info); ok {
+			levels.add(storedDir{name: d.name, e: e})
+		}
+	}
+	for _, level := range levels {
+		eg, gctx := errgroup.WithContext(ctx)
+		eg.SetLimit(runtimex.NumCPU())
+		for _, d := range level {
+			eg.Go(func() error {
+				_, err := hfs.directory.store(gctx, d.name, d.e)
+				if err != nil {
+					return fmt.Errorf("failed to store dir %q: %w", d.name, err)
+				}
+				return nil
+			})
+		}
+		if err := eg.Wait(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // storeNonDirs stores non-dir entries (files, symlinks) in hfs.

@@ -2562,17 +2562,20 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		}
 	}
 	// create intermediate dir of elem.
-	mtime := time.Now()
 	if runtime.GOOS == "windows" && !strings.HasSuffix(pe.elems[0], `\`) {
 		// elems[0] is drive letter. e.g "c:"
 		pe.elems[0] += `\`
 	}
 	fullname := filepath.Join(pe.elems...)
+	var newDent *entry
 	dfi, err := os.Lstat(fullname)
-	if err == nil {
-		mtime = dfi.ModTime()
+	if err != nil {
+		newDent = newIntermediateDirEntry(time.Now())
+	} else {
+		dirEnt, isDir := newPlainDirEntry(dfi)
 		switch {
-		case dfi.IsDir():
+		case isDir:
+			newDent = dirEnt
 		case dfi.Mode().Type() == fs.ModeSymlink:
 			target, err := os.Readlink(fullname)
 			if err != nil {
@@ -2584,7 +2587,7 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 			newDent := &entry{
 				lready: lready,
 				mode:   0644 | fs.ModeSymlink,
-				mtime:  mtime,
+				mtime:  dfi.ModTime(),
 				target: target,
 			}
 			dent := newDent
@@ -2600,17 +2603,6 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 			clog.Warningf(ctx, "unexpected mode %s: %s", fullname, dfi.Mode().Type())
 			return nil, "", false
 		}
-	}
-	lready := make(chan bool, 1)
-	lready <- true
-	newDent := &entry{
-		lready: lready,
-		mode:   0o644 | fs.ModeDir,
-		mtime:  mtime,
-		// don't set directory.mtime for intermediate dir.
-		// mtime will be updated by updateDir
-		// when all dirents have been loaded.
-		directory: &directory{},
 	}
 	// TODO: store newDent.err=fs.ErrNotExist when notExistEntry and err=fs.ErrNotExist?
 	var dent *entry
@@ -2655,6 +2647,33 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		return nil, "", false
 	}
 	return d, target, false
+}
+
+// newPlainDirEntry returns the entry of a directory that contains stored
+// entries and is not recorded in the state, from fi, what lstat returned
+// for it. It returns false when fi is not a directory.
+func newPlainDirEntry(fi fs.FileInfo) (*entry, bool) {
+	if !fi.IsDir() {
+		return nil, false
+	}
+	return newIntermediateDirEntry(fi.ModTime()), true
+}
+
+// newIntermediateDirEntry returns the entry of a directory that has
+// stored entries inside it, with mtime set to the mtime of that directory
+// on the disk.
+func newIntermediateDirEntry(mtime time.Time) *entry {
+	lready := make(chan bool, 1)
+	lready <- true
+	return &entry{
+		lready: lready,
+		mode:   0o644 | fs.ModeDir,
+		mtime:  mtime,
+		// don't set directory.mtime for intermediate dir.
+		// mtime will be updated by updateDir
+		// when all dirents have been loaded.
+		directory: &directory{},
+	}
 }
 
 func (d *directory) delete(ctx context.Context, fname string) {

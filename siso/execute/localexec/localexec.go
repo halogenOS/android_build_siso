@@ -100,6 +100,9 @@ func run(ctx context.Context, cmd *execute.Cmd) (*rpb.ActionResult, error) {
 	}
 	c.Env = cmd.Env
 	c.Dir = filepath.Join(cmd.ExecRoot, cmd.Dir)
+	if cmd.Cgroup != nil {
+		startInCgroup(c, cmd.Cgroup)
+	}
 	c.Stdout = cmd.StdoutWriter()
 	c.Stderr = cmd.StderrWriter()
 	var consoleWG sync.WaitGroup

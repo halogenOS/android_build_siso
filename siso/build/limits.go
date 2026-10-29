@@ -6,15 +6,19 @@ package build
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 
+	"go.chromium.org/build/siso/machineresources"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/runtimex"
+	"go.chromium.org/build/siso/stepcgroup"
 	"go.chromium.org/build/siso/ui"
 )
 
@@ -49,7 +53,33 @@ type Limits struct {
 	REWrap     int
 	Cache      int
 	Thread     int
+
+	// LocalSizing makes Local the number of local slots at the start of
+	// a build only. The builder then sizes them while it builds. It is
+	// nil when Local is used for the whole build.
+	LocalSizing *LocalSizing
+	// localFixed is whether a number of local slots was given, which is
+	// used for the whole build.
+	localFixed bool
 }
+
+// LocalSizing is what the builder sizes the local slots from.
+type LocalSizing struct {
+	reader *machineresources.Reader
+	// most is the most local slots a build may reach.
+	most int
+	// cgroupRoot contains the cgroups for steps. It is nil when steps
+	// cannot run in separate cgroups.
+	cgroupRoot *stepcgroup.Root
+}
+
+// FilesPerLocalStep is the number of open files that a local step is
+// expected to need.
+const FilesPerLocalStep = 8
+
+// tasksPerLocalStep is the number of tasks that a local step needs at
+// least: the thread that waits for the step and the process it runs.
+const tasksPerLocalStep = 2
 
 var (
 	limitOnce     sync.Once
@@ -77,13 +107,6 @@ func DefaultLimits(ctx context.Context) Limits {
 			REWrap: limitForREWrapper(ctx, numCPU),
 			Cache:  stepLimitFactor * numCPU,
 		}
-		// On many cores machine, it would hit default max thread limit = 10000.
-		// Usually, it would require 1/3 of stepLimit threads (cache miss case?).
-		// For safe, sets 1/2 of stepLimit for max threads. b/325565625
-		maxThreads := defaultLimits.Step / 2
-		if maxThreads > 10000 {
-			defaultLimits.Thread = maxThreads
-		}
 		overrides := os.Getenv("SISO_LIMITS")
 		if overrides == "" {
 			return
@@ -109,7 +132,7 @@ func DefaultLimits(ctx context.Context) Limits {
 			case "scandeps":
 				defaultLimits.ScanDeps = n
 			case "local":
-				defaultLimits.Local = n
+				defaultLimits.FixLocal(n)
 			case "fastlocal":
 				defaultLimits.FastLocal = n
 			case "startlocal":
@@ -130,6 +153,101 @@ func DefaultLimits(ctx context.Context) Limits {
 		}
 	})
 	return defaultLimits
+}
+
+// FixLocal sets the number of local slots to n for the whole build.
+func (l *Limits) FixLocal(n int) {
+	l.Local = n
+	l.LocalSizing = nil
+	l.localFixed = true
+}
+
+// SizesLocal reports whether SizeLocal makes the builder size the local
+// slots, as no number of local slots was given.
+func (l Limits) SizesLocal() bool {
+	return !l.localFixed
+}
+
+// SizeLocal makes the builder size the local slots while it builds, unless
+// a number of local slots was given. remoteFiles is the number of files
+// that remote execution needs open. cgroupRoot contains the cgroups for
+// steps. Where it is nil, cgroupErr is why steps cannot run in separate
+// cgroups, or nil where none were asked for. Where the kernel does not
+// report what the sizing reads, Local is used for the whole build.
+func (l *Limits) SizeLocal(ctx context.Context, remoteFiles uint64, cgroupRoot *stepcgroup.Root, cgroupErr error) {
+	if l.localFixed {
+		return
+	}
+	var reader *machineresources.Reader
+	var err error
+	if cgroupRoot != nil {
+		reader, err = cgroupRoot.NewReader()
+	} else {
+		reader, err = machineresources.NewReader()
+	}
+	if errors.Is(err, errors.ErrUnsupported) {
+		clog.Infof(ctx, "local slots are fixed at %d: %v", l.Local, err)
+		return
+	}
+	if err == nil {
+		var most int
+		most, err = l.findMostLocalSlots(reader, remoteFiles)
+		if err == nil {
+			l.Local = min(int(math.Ceil(reader.CPUs())), most)
+			l.LocalSizing = &LocalSizing{reader: reader, most: most, cgroupRoot: cgroupRoot}
+			clog.Infof(ctx, "local slots start at %d and are sized up to %d", l.Local, most)
+			if cgroupErr != nil {
+				warnLocal(ctx, fmt.Sprintf("local jobs are at most %d, as steps cannot run in separate cgroups: %v", l.Local, cgroupErr))
+			}
+			return
+		}
+	}
+	warnLocal(ctx, fmt.Sprintf("local jobs are fixed at %d: %v", l.Local, err))
+}
+
+// warnLocal writes message about the local jobs to the log and the
+// terminal.
+func warnLocal(ctx context.Context, message string) {
+	clog.Warningf(ctx, "%s", message)
+	ui.Default.Warningf("%s", ui.SGR(ui.Yellow, "WARNING: "+message+"\n"))
+}
+
+// findMostLocalSlots returns the most local slots a build may reach under
+// the limits of the machine: the step limit, the share of the thread limit
+// for threads that block, and the limits on open files and tasks.
+func (l Limits) findMostLocalSlots(reader *machineresources.Reader, remoteFiles uint64) (int, error) {
+	limits, err := reader.ReadProcessLimits()
+	if err != nil {
+		return 0, err
+	}
+	most := min(
+		uint64(l.Step),
+		uint64(runtimex.BlockingThreadShare(l.threadLimit())),
+		(limits.OpenFiles-min(limits.OpenFiles, remoteFiles))/FilesPerLocalStep,
+		limits.Tasks/tasksPerLocalStep,
+	)
+	// A build needs one slot to run its local steps at all.
+	return int(max(1, most)), nil
+}
+
+// MaxLocal returns the most local slots a build may reach.
+func (l Limits) MaxLocal() int {
+	if l.LocalSizing != nil {
+		return l.LocalSizing.most
+	}
+	return l.Local
+}
+
+// threadLimit returns the number of OS threads a build needs the Go runtime
+// to allow.
+func (l Limits) threadLimit() int {
+	if l.Thread > 0 {
+		return l.Thread
+	}
+	// On many cores machine, it would hit default max thread limit = 10000.
+	// Usually, it would require 1/3 of stepLimit threads (cache miss case?).
+	// For safe, sets 1/2 of stepLimit for max threads. b/325565625
+	return max(runtimex.ThreadLimit(), l.Step/2)
 }
 
 // UnitTestLimits returns limits used in unit tests.

@@ -94,10 +94,24 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		stateMessage = "local exec [fallback]"
 	}
 
+	var ticket *slotTicket
+	if b.localSlotSizer != nil {
+		ticket = b.localSlotSizer.queue(sema, step.def.ActionName())
+		defer ticket.leave()
+		if err := ticket.awaitEstimate(ctx); err != nil {
+			return err
+		}
+	}
 	queueTime := time.Now()
 	var dur time.Duration
 	step.setPhase(phase.wait())
-	err = sema.Do(ctx, step.weight, func(ctx context.Context) error {
+	err = b.inputReadAhead.do(ctx, sema, step.weight, step.cmd.ExecRoot, step.cmd.AllInputs(), func(ctx context.Context) error {
+		if ticket != nil {
+			if cgroup := ticket.start(ctx); cgroup != nil {
+				step.cmd.Cgroup = cgroup.Dir()
+				defer func() { step.cmd.Cgroup = nil }()
+			}
+		}
 		clog.Infof(ctx, "step state: %s", stateMessagePrefix+stateMessage)
 		step.setPhase(phase)
 		if step.cmd.Console {
@@ -126,6 +140,9 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		}
 		step.metrics.RunTime = IntervalMetric(time.Since(started))
 		step.metrics.done(ctx, step, b.start)
+		if ticket != nil {
+			ticket.finish(ctx)
+		}
 		return err
 	})
 	if !errors.Is(err, context.Canceled) {

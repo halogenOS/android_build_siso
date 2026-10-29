@@ -7,7 +7,6 @@ package semaphore
 import (
 	"container/heap"
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,10 +25,46 @@ const (
 
 // request represents a pending request in the priority queue.
 type request struct {
+	rank  Rank
+	ready chan int
+	index int // The index of the request in the heap.
+	state atomic.Int32
+}
+
+// Rank is the place of a waiting request in the order in which a
+// Prioritized semaphore grants slots.
+type Rank struct {
 	weight int
-	ready  chan int
-	index  int // The index of the request in the heap.
-	state  atomic.Int32
+	// seq orders requests of equal weight by the time they began to
+	// wait.
+	seq uint64
+}
+
+// Before reports whether the semaphore grants a slot to the request of r
+// before the request of o: the higher weight first, and of equal weights
+// the request that began to wait first.
+func (r Rank) Before(o Rank) bool {
+	if r.weight != o.weight {
+		return r.weight > o.weight
+	}
+	return r.seq < o.seq
+}
+
+// Waiter is a request that waits for a slot of a Prioritized semaphore.
+type Waiter struct {
+	req *request
+}
+
+// Rank returns the place of the request in the order in which the
+// semaphore grants slots.
+func (w Waiter) Rank() Rank {
+	return w.req.rank
+}
+
+// Waiting reports whether the request still waits: it neither got a slot
+// nor stopped waiting.
+func (w Waiter) Waiting() bool {
+	return w.req.state.Load() == stateWaiting
 }
 
 // priorityQueue implements heap.Interface and holds requests.
@@ -39,8 +74,7 @@ type priorityQueue []*request
 func (pq priorityQueue) Len() int { return len(pq) }
 
 func (pq priorityQueue) Less(i, j int) bool {
-	// Higher weight has higher priority.
-	return pq[i].weight > pq[j].weight
+	return pq[i].rank.Before(pq[j].rank)
 }
 
 func (pq priorityQueue) Swap(i, j int) {
@@ -66,15 +100,20 @@ func (pq *priorityQueue) Pop() any {
 	return req
 }
 
-// Prioritized is a semaphore that prioritizes waiters by weight.
+// Prioritized is a semaphore that prioritizes waiters by weight, and
+// waiters of equal weight by the order in which they began to wait.
+// Its capacity can change while it is in use.
 type Prioritized struct {
-	name     string
-	capacity int
+	name string
 
 	mu       sync.Mutex
-	used     int
+	capacity int
+	used     countOverTime // held slots
+	queued   countOverTime // requests waiting for a slot
 	freeTIDs []int
 	pq       priorityQueue
+	// nextSeq is the seq of the next request that waits.
+	nextSeq uint64
 
 	waitSpanName string
 	servSpanName string
@@ -83,27 +122,70 @@ type Prioritized struct {
 	reqs  atomic.Int64
 }
 
+// countOverTime is a count together with its sum over time: the time each
+// value of the count lasted, multiplied by the value.
+type countOverTime struct {
+	n     int
+	sum   time.Duration
+	since time.Time // when n last changed
+}
+
+// set changes the count to n at now.
+func (c *countOverTime) set(n int, now time.Time) {
+	c.sum = c.total(now)
+	c.n = n
+	c.since = now
+}
+
+// total returns the sum of the count over time up to now.
+func (c *countOverTime) total(now time.Time) time.Duration {
+	return c.sum + time.Duration(c.n)*now.Sub(c.since)
+}
+
 // NewPrioritized creates a new priority semaphore with a name and capacity.
 func NewPrioritized(name string, n int) *Prioritized {
-	startTID := int(tidCounter.Add(int64(n))) - n
-	tids := make([]int, 0, n)
-	for i := range n {
-		tids = append(tids, startTID+i)
-	}
+	now := time.Now()
 	s := &Prioritized{
-		name:         fmt.Sprintf("%s/%d", name, n),
+		name:         name,
 		capacity:     n,
-		freeTIDs:     tids,
-		waitSpanName: fmt.Sprintf("wait:%s/%d", name, n),
-		servSpanName: fmt.Sprintf("serv:%s/%d", name, n),
+		used:         countOverTime{since: now},
+		queued:       countOverTime{since: now},
+		freeTIDs:     newTIDs(n),
+		waitSpanName: "wait:" + name,
+		servSpanName: "serv:" + name,
 	}
 	heap.Init(&s.pq)
 	return s
 }
 
+// newTIDs reserves n thread ids for trace rows of slots.
+func newTIDs(n int) []int {
+	startTID := int(tidCounter.Add(int64(n))) - n
+	tids := make([]int, 0, n)
+	for i := range n {
+		tids = append(tids, startTID+i)
+	}
+	return tids
+}
+
+// takeFreeTIDLocked takes a slot and returns its thread id. s.mu must be
+// held.
+func (s *Prioritized) takeFreeTIDLocked() int {
+	tid := s.freeTIDs[len(s.freeTIDs)-1]
+	s.freeTIDs = s.freeTIDs[:len(s.freeTIDs)-1]
+	s.used.set(s.used.n+1, time.Now())
+	return tid
+}
+
 // WaitAcquire acquires a semaphore slot, waiting if necessary.
 // Higher weight requests are prioritized.
 func (s *Prioritized) WaitAcquire(ctx context.Context, weight int) (context.Context, func(error), error) {
+	return s.waitAcquire(ctx, weight, func(Waiter) {})
+}
+
+// waitAcquire is WaitAcquire, and calls waiting with the request when the
+// request has to wait for a slot, before it waits.
+func (s *Prioritized) waitAcquire(ctx context.Context, weight int, waiting func(Waiter)) (context.Context, func(error), error) {
 	_, waitSpan := trace.NewSpan(ctx, s.waitSpanName)
 	waitSpan.SetAttr("weight", weight)
 	s.waits.Add(1)
@@ -113,10 +195,8 @@ func (s *Prioritized) WaitAcquire(ctx context.Context, weight int) (context.Cont
 
 	s.mu.Lock()
 	// If there's capacity, acquire immediately.
-	if s.used < s.capacity {
-		tid := s.freeTIDs[len(s.freeTIDs)-1]
-		s.freeTIDs = s.freeTIDs[:len(s.freeTIDs)-1]
-		s.used++
+	if s.used.n < s.capacity {
+		tid := s.takeFreeTIDLocked()
 		s.mu.Unlock()
 		s.reqs.Add(1)
 		ctx, servSpan := trace.NewSpan(ctx, s.servSpanName)
@@ -127,11 +207,16 @@ func (s *Prioritized) WaitAcquire(ctx context.Context, weight int) (context.Cont
 
 	// Otherwise, wait in the priority queue.
 	req := &request{
-		weight: weight,
-		ready:  make(chan int),
+		rank: Rank{weight: weight, seq: s.nextSeq},
+		// A request gets one slot, so the send under s.mu never blocks.
+		// The caller can then call NextWaiting from waiting.
+		ready: make(chan int, 1),
 	}
+	s.nextSeq++
 	heap.Push(&s.pq, req)
+	s.queued.set(s.queued.n+1, time.Now())
 	s.mu.Unlock()
+	waiting(Waiter{req: req})
 
 	select {
 	case tid := <-req.ready:
@@ -163,6 +248,7 @@ func (s *Prioritized) WaitAcquire(ctx context.Context, weight int) (context.Cont
 		if req.index != -1 {
 			heap.Remove(&s.pq, req.index)
 		}
+		s.queued.set(s.queued.n-1, time.Now())
 		s.mu.Unlock()
 		return ctx, func(error) {}, oerr
 	}
@@ -186,18 +272,101 @@ func (s *Prioritized) privateRelease(tid int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for s.pq.Len() > 0 {
-		req := heap.Pop(&s.pq).(*request)
-		if req.state.CompareAndSwap(stateWaiting, stateAcquired) {
-			// Successfully acquired, signal the waiter.
+	// A slot held beyond a reduced capacity is not handed on.
+	if s.used.n <= s.capacity {
+		if req := s.popWaiterLocked(); req != nil {
 			req.ready <- tid
 			return
 		}
+	}
+	s.freeTIDs = append(s.freeTIDs, tid)
+	s.used.set(s.used.n-1, time.Now())
+}
+
+// popWaiterLocked removes the waiting request with the highest weight from
+// the queue, marks it acquired and returns it. It returns nil when no
+// request waits. s.mu must be held.
+func (s *Prioritized) popWaiterLocked() *request {
+	for s.pq.Len() > 0 {
+		req := heap.Pop(&s.pq).(*request)
+		if req.state.CompareAndSwap(stateWaiting, stateAcquired) {
+			s.queued.set(s.queued.n-1, time.Now())
+			return req
+		}
 		// The request was canceled, try the next one.
 	}
-	// No other requests were waiting. Decrement `used` counter.
-	s.freeTIDs = append(s.freeTIDs, tid)
-	s.used--
+	return nil
+}
+
+// NextWaiting returns the ranks of at most n waiting requests, those that
+// get a slot next, in the order in which they get it. It returns none for
+// an n below 1.
+func (s *Prioritized) NextWaiting(n int) []Rank {
+	if n < 1 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := make([]Rank, 0, min(n, s.pq.Len()))
+	// candidates are the indexes in s.pq whose parent was popped. The
+	// request that gets a slot first is on top.
+	candidates := heapIndexes{pq: s.pq}
+	if s.pq.Len() > 0 {
+		candidates.indexes = []int{0}
+	}
+	for len(next) < n && candidates.Len() > 0 {
+		i := heap.Pop(&candidates).(int)
+		if s.pq[i].state.Load() == stateWaiting {
+			next = append(next, s.pq[i].rank)
+		}
+		for _, child := range []int{2*i + 1, 2*i + 2} {
+			if child < s.pq.Len() {
+				heap.Push(&candidates, child)
+			}
+		}
+	}
+	return next
+}
+
+// heapIndexes implements heap.Interface on indexes into pq, ordered as pq
+// orders the requests at those indexes.
+type heapIndexes struct {
+	pq      priorityQueue
+	indexes []int
+}
+
+func (h *heapIndexes) Len() int { return len(h.indexes) }
+
+func (h *heapIndexes) Less(i, j int) bool { return h.pq.Less(h.indexes[i], h.indexes[j]) }
+
+func (h *heapIndexes) Swap(i, j int) { h.indexes[i], h.indexes[j] = h.indexes[j], h.indexes[i] }
+
+func (h *heapIndexes) Push(x any) { h.indexes = append(h.indexes, x.(int)) }
+
+func (h *heapIndexes) Pop() any {
+	n := len(h.indexes)
+	i := h.indexes[n-1]
+	h.indexes = h.indexes[:n-1]
+	return i
+}
+
+// SetCapacity sets the number of slots to n. When n grows, waiters get the
+// added slots right away. When n shrinks, held slots remain held until they
+// are released, and no waiter gets a slot until fewer than n are held.
+func (s *Prioritized) SetCapacity(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.capacity = n
+	if missing := n - s.used.n - len(s.freeTIDs); missing > 0 {
+		s.freeTIDs = append(s.freeTIDs, newTIDs(missing)...)
+	}
+	for s.used.n < s.capacity {
+		req := s.popWaiterLocked()
+		if req == nil {
+			return
+		}
+		req.ready <- s.takeFreeTIDLocked()
+	}
 }
 
 // Name returns name of the semaphore.
@@ -207,14 +376,35 @@ func (s *Prioritized) Name() string {
 
 // Capacity returns capacity of the semaphore.
 func (s *Prioritized) Capacity() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.capacity
+}
+
+// Usage is the use of a semaphore from its creation up to At, summed over
+// time. The growth of a sum over an interval, divided by the interval, is
+// the average count over the interval.
+type Usage struct {
+	At time.Time
+	// HeldSlots is the time slots were held, summed over slots.
+	HeldSlots time.Duration
+	// Queued is the time requests waited for a slot, summed over requests.
+	Queued time.Duration
+}
+
+// Usage returns the use of the semaphore up to now.
+func (s *Prioritized) Usage() Usage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	return Usage{At: now, HeldSlots: s.used.total(now), Queued: s.queued.total(now)}
 }
 
 // NumServs returns number of currently served.
 func (s *Prioritized) NumServs() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.used
+	return s.used.n
 }
 
 // NumWaits returns number of waiters.
@@ -228,9 +418,17 @@ func (s *Prioritized) NumRequests() int {
 }
 
 // Do runs f under the semaphore with the given weight.
-func (s *Prioritized) Do(ctx context.Context, weight int, f func(ctx context.Context) error) (err error) {
+func (s *Prioritized) Do(ctx context.Context, weight int, f func(ctx context.Context) error) error {
+	return s.DoReportingWaiter(ctx, weight, func(Waiter) {}, f)
+}
+
+// DoReportingWaiter runs f under the semaphore with the given weight. When
+// the request has to wait for a slot, it first calls waiting with the
+// request, in the goroutine of the caller and before f. waiting may call
+// NextWaiting.
+func (s *Prioritized) DoReportingWaiter(ctx context.Context, weight int, waiting func(Waiter), f func(ctx context.Context) error) (err error) {
 	var done func(error)
-	ctx, done, err = s.WaitAcquire(ctx, weight)
+	ctx, done, err = s.waitAcquire(ctx, weight, waiting)
 	if err != nil {
 		return err
 	}

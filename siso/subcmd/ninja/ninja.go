@@ -35,8 +35,10 @@ import (
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi"
 	"go.chromium.org/build/siso/signals"
+	"go.chromium.org/build/siso/stepcgroup"
 	"go.chromium.org/build/siso/toolsupport/artfsutil"
 	"go.chromium.org/build/siso/toolsupport/cogutil"
+	"go.chromium.org/build/siso/toolsupport/ninjautil"
 	"go.chromium.org/build/siso/toolsupport/soongutil"
 	"go.chromium.org/build/siso/ui"
 )
@@ -210,7 +212,7 @@ func (c *Command) computeLimits(ctx context.Context) build.Limits {
 	// not of exec root.
 	limits := build.DefaultLimits(ctx)
 	if c.localJobs > 0 {
-		limits.Local = c.localJobs
+		limits.FixLocal(c.localJobs)
 	}
 	if c.remoteJobs > 0 {
 		limits.Remote = c.remoteJobs
@@ -241,8 +243,29 @@ func (c *Command) computeLimits(ctx context.Context) build.Limits {
 		limits.FastLocal = 0
 		limits.StartLocal = 0
 	}
+	var cgroupRoot *stepcgroup.Root
+	var cgroupErr error
+	if limits.SizesLocal() && c.runsLocalSteps() {
+		cgroupRoot, cgroupErr = stepcgroup.Delegate(ctx)
+	}
+	limits.SizeLocal(ctx, c.remoteFiles(limits), cgroupRoot, cgroupErr)
 	c.checkResourceLimits(ctx, limits)
 	return limits
+}
+
+// runsLocalSteps reports whether the command builds targets, which a dry
+// run, a subtool and preparing the inputs of targets do not.
+func (c *Command) runsLocalSteps() bool {
+	return !c.dryRun && c.subtool == "" && !c.prepare
+}
+
+// remoteFiles returns the number of files that remote execution needs open.
+func (c *Command) remoteFiles(limits build.Limits) uint64 {
+	if c.offline {
+		return 0
+	}
+	// reproxy grpc client+server, scandeps server client+server
+	return uint64(limits.Remote) * 4
 }
 
 func (c *Command) initCredentials(ctx context.Context) (cred.Cred, error) {
@@ -311,7 +334,6 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	defer doneLock()
 	defer resetCrashOutput()
 
-	limits := c.computeLimits(ctx)
 	projectID := c.reopt.UpdateProjectID(c.projectID)
 
 	credential, err := c.initCredentials(ctx)
@@ -480,6 +502,9 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 			}
 		}
 	}()
+	// The Ninja files load while setupHashFS checks the files of the fs state.
+	load := startNinjaLoad(ctx, c.fname, buildPath)
+	defer load.stop()
 	hashFS, closeHashFS, err := c.setupHashFS(ctx, buildPath, ds)
 	if err != nil {
 		return stats, err
@@ -517,6 +542,7 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	}
 	// It mutates finalErr, hence passing over pointer.
 	defer done(&finalErr)
+	limits := c.computeLimits(ctx)
 	bopts := c.initBuildOpts(ctx, projectID, buildPath, config, ds, hashFS, limits, traceExporter, logWriters)
 	spin.Start("loading/recompacting deps log")
 	err = eg.Wait()
@@ -540,7 +566,7 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 		}
 	}
 
-	err = ninjabuild.CheckManifest(ctx, c.fname, buildPath, config, hashFS, localDepsLog, &bopts)
+	rebuilt, err := ninjabuild.CheckManifest(ctx, c.fname, buildPath, config, hashFS, localDepsLog, &bopts)
 	if err != nil {
 		return stats, err
 	}
@@ -553,7 +579,14 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	}
 	spin.Stop(nil)
 	spin.Start("load %s", c.fname)
-	nstate, err := ninjabuild.Load(ctx, c.fname, buildPath)
+	var nstate *ninjautil.State
+	if rebuilt {
+		// The early load read the Ninja files from before the rebuild.
+		load.stop()
+		nstate, err = ninjabuild.Load(ctx, c.fname, buildPath)
+	} else {
+		nstate, err = load.wait()
+	}
 	if err != nil {
 		spin.Stop(errors.New(""))
 		return stats, err

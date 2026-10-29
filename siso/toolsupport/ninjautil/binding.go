@@ -47,6 +47,15 @@ func (sb *shardBindings) init(seed maphash.Seed, n int) {
 	}
 }
 
+// shard returns the shard of key. sb has at least one shard.
+func (sb *shardBindings) shard(key []byte) *bindingList {
+	if len(sb.shards) == 1 {
+		return &sb.shards[0]
+	}
+	h := maphash.Bytes(sb.seed, key)
+	return &sb.shards[h&uint64(len(sb.shards)-1)]
+}
+
 // get looks up evalString associated with key before pos, if any.
 // when pos < 0, no pos check.
 func (sb *shardBindings) get(pos int, key []byte) (evalString, bool) {
@@ -57,13 +66,7 @@ func (sb *shardBindings) get(pos int, key []byte) (evalString, bool) {
 	if len(sb.shards) == 0 {
 		return zero, false
 	}
-	var m *bindingList
-	if len(sb.shards) == 1 {
-		m = &sb.shards[0]
-	} else {
-		h := maphash.Bytes(sb.seed, key)
-		m = &sb.shards[h&uint64(len(sb.shards)-1)]
-	}
+	m := sb.shard(key)
 	var ret evalString
 	var found bool
 	// m.list is not ordered by pos, but need to find the largest
@@ -91,19 +94,33 @@ func (sb *shardBindings) set(key []byte, value evalString) {
 	if len(sb.shards) == 0 {
 		return
 	}
-	var m *bindingList
-	if len(sb.shards) == 1 {
-		m = &sb.shards[0]
-	} else {
-		h := maphash.Bytes(sb.seed, key)
-		m = &sb.shards[h&uint64(len(sb.shards)-1)]
-	}
+	m := sb.shard(key)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.list = append(m.list, binding{
 		name:  key,
 		value: value,
 	})
+}
+
+// replace sets the value of every binding of key to value, a literal
+// string, and does not change the position of each. It reports whether sb
+// has a binding of key.
+func (sb *shardBindings) replace(key, value []byte) bool {
+	if sb == nil || len(sb.shards) == 0 {
+		return false
+	}
+	m := sb.shard(key)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	replaced := false
+	for i := range m.list {
+		if bytes.Equal(m.list[i].name, key) {
+			m.list[i].value = evalString{pos: m.list[i].value.pos, v: value}
+			replaced = true
+		}
+	}
+	return replaced
 }
 
 // keys returns a list of keys in shardBindings.

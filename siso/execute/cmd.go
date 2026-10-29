@@ -238,6 +238,11 @@ type Cmd struct {
 	// OOMScoreAdj is value to set oom_score_adj on local exec (linux only)
 	OOMScoreAdj *int
 
+	// Cgroup is the open directory of the cgroup v2 cgroup that local
+	// exec starts the process in (linux only). Nil starts it in the
+	// cgroup of siso.
+	Cgroup *os.File
+
 	// outfiles is outputs of the step in build graph.
 	// These outputs will be recorded with cmdhash.
 	// Other outputs in c.Outputs will be recorded without cmdhash.

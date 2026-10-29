@@ -394,6 +394,17 @@ func (s *State) Binding(name string) string {
 	return string(value)
 }
 
+// ReplaceBinding sets every top-level definition of the binding name to
+// value, which steps use as a literal string. Each definition has the same
+// place in the manifest, so the bindings it shadows are shadowed as
+// before. It fails when the top level does not define name.
+func (s *State) ReplaceBinding(name, value string) error {
+	if !s.scope.bindings.replace([]byte(name), []byte(value)) {
+		return fmt.Errorf("the top level does not define %s", name)
+	}
+	return nil
+}
+
 // HasBinding reports whether the top level of the manifest defines the
 // binding name.
 func (s *State) HasBinding(name string) bool {

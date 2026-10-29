@@ -89,7 +89,9 @@ func (p *ManifestParser) loadFile(ctx context.Context, fname string) error {
 	for _, fname := range fp.fileState.subninjas {
 		scope := newFileScope(fp.scope)
 		p.eg.Go(func() error {
-			p.sema <- struct{}{}
+			if err := acquire(ctx, p.sema); err != nil {
+				return err
+			}
 			defer func() { <-p.sema }()
 			subparser := &ManifestParser{
 				state: p.state,

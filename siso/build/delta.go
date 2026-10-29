@@ -93,6 +93,22 @@ type DeltaMode interface {
 	newSelector(ctx context.Context, b *Builder) stepSelector
 }
 
+// DeltaConfig is the configuration of a delta build, as its flags give it.
+type DeltaConfig struct {
+	// BaseDir is the build directory of the base build. Dir receives
+	// the outputs of the steps in the delta at their paths relative to
+	// BaseDir. Both are relative to the exec root, or absolute outside
+	// of it.
+	BaseDir, Dir string
+	Variables    DeltaVariables
+	// WholeDirOutputs are the outputs whose parent directories the delta
+	// build copies as a whole.
+	WholeDirOutputs DeltaWholeDirOutputs
+	// InputTime is the delta variable that the delta build sets to the
+	// newest modification time of the files read by its delta, or nil.
+	InputTime *DeltaInputTime
+}
+
 // DeltaOptions configures a delta build: a build that continues from the
 // state of a base build and runs only the steps of its delta, as
 // deltaMembership decides. The steps in the delta write their outputs into
@@ -110,19 +126,25 @@ type DeltaOptions struct {
 	// build copies as a whole, relative to the exec root or absolute
 	// outside of it.
 	wholeDirOutputs map[string]bool
+	// inputTime is the delta variable that the delta build sets to the
+	// newest modification time of the files read by its delta, or nil.
+	inputTime *DeltaInputTime
 }
 
 var _ DeltaMode = (*DeltaOptions)(nil)
 
-// NewDeltaOptions returns the options of a delta build with variables on
-// the base build in baseDir that writes into dir, both relative to the
-// exec root or absolute outside of it, and that copies the parent
-// directories of wholeDirOutputs as a whole. It fails when the delta
-// build could not write its outputs separately from the files of the base
-// build, or when the parent directory of one of wholeDirOutputs does not
-// lie below baseDir, or lies in dir or contains it.
-func NewDeltaOptions(path *Path, baseDir, dir string, variables DeltaVariables, wholeDirOutputs DeltaWholeDirOutputs) (*DeltaOptions, error) {
+// NewDeltaOptions returns the options of the delta build that config
+// describes. It fails when the delta build could not write its outputs
+// separately from the files of the base build, when the parent directory
+// of one of the whole dir outputs does not lie below the base dir, or lies
+// in the delta dir or contains it, or when the variable of the input time
+// is not one of the delta variables.
+func NewDeltaOptions(path *Path, config DeltaConfig) (*DeltaOptions, error) {
+	baseDir, dir := config.BaseDir, config.Dir
 	switch {
+	case config.InputTime != nil && !slices.Contains(config.Variables.names, config.InputTime.variable):
+		return nil, fmt.Errorf("the delta input time sets %s, which is not one of the delta variables. "+
+			"Add it to -delta_variables", config.InputTime.variable)
 	case hashfs.InDir(path.ExecRoot, absFromExecRoot(path.ExecRoot, baseDir)):
 		return nil, fmt.Errorf("delta base dir %s must not contain the exec root %s", baseDir, path.ExecRoot)
 	case hashfs.InDir(path.Dir, baseDir):
@@ -130,8 +152,8 @@ func NewDeltaOptions(path *Path, baseDir, dir string, variables DeltaVariables, 
 	case hashfs.InDir(baseDir, dir):
 		return nil, fmt.Errorf("delta dir %s must not be or contain the delta base dir %s", dir, baseDir)
 	}
-	outputs := make(map[string]bool, len(wholeDirOutputs.paths))
-	for _, given := range wholeDirOutputs.paths {
+	outputs := make(map[string]bool, len(config.WholeDirOutputs.paths))
+	for _, given := range config.WholeDirOutputs.paths {
 		fname, err := path.FromWD(filepath.Clean(given))
 		if err != nil {
 			return nil, fmt.Errorf("could not resolve the output %s: %w", given, err)
@@ -145,8 +167,9 @@ func NewDeltaOptions(path *Path, baseDir, dir string, variables DeltaVariables, 
 	return &DeltaOptions{
 		baseDir:         baseDir,
 		dir:             dir,
-		variables:       variables,
+		variables:       config.Variables,
 		wholeDirOutputs: outputs,
+		inputTime:       config.InputTime,
 	}, nil
 }
 
@@ -154,7 +177,7 @@ func NewDeltaOptions(path *Path, baseDir, dir string, variables DeltaVariables, 
 func (o *DeltaOptions) ContinuesBaseBuild() bool { return true }
 
 func (o *DeltaOptions) newSelector(ctx context.Context, b *Builder) stepSelector {
-	return newDeltaRun(ctx, b.path, b.hashFS, o, b.explainWriter, b.checkBaseStep)
+	return newDeltaRun(ctx, b.path, b.hashFS, o, b.explainWriter, b)
 }
 
 // CheckWriteDir checks that the delta build may write into dir, relative
@@ -221,12 +244,13 @@ type deltaRun struct {
 	spellings       dirSpellings
 	membership      *deltaMembership
 	wholeDirOutputs map[string]bool
+	inputTime       *DeltaInputTime
 	// explain receives the reasons of the selection.
 	explain io.Writer
 
-	// checkBase reports why def, a step outside the delta, is not
-	// current in the base build, and false when it is current.
-	checkBase func(ctx context.Context, def StepDef) (staleStep, bool)
+	// base is the state of the base build that the delta run continues
+	// from.
+	base baseBuildState
 
 	// steps are the steps of membership, by the same indexes.
 	steps []deltaStep
@@ -254,7 +278,19 @@ type deltaRun struct {
 
 var _ stepSelector = (*deltaRun)(nil)
 
-func newDeltaRun(ctx context.Context, path *Path, hashFS *hashfs.HashFS, opts *DeltaOptions, explain io.Writer, checkBase func(context.Context, StepDef) (staleStep, bool)) *deltaRun {
+// baseBuildState is the state of the base build that a delta run reads.
+type baseBuildState interface {
+	// checkBaseStep reports why def, a step outside the delta, is not
+	// current in the base build, and false when it is current.
+	checkBaseStep(ctx context.Context, def StepDef) (staleStep, bool)
+	// loadTargetState returns the state of the file or name in, from the
+	// file state of the build.
+	loadTargetState(ctx context.Context, in string) (targetState, error)
+}
+
+var _ baseBuildState = (*Builder)(nil)
+
+func newDeltaRun(ctx context.Context, path *Path, hashFS *hashfs.HashFS, opts *DeltaOptions, explain io.Writer, base baseBuildState) *deltaRun {
 	return &deltaRun{
 		path:            path,
 		hashFS:          hashFS,
@@ -262,8 +298,9 @@ func newDeltaRun(ctx context.Context, path *Path, hashFS *hashfs.HashFS, opts *D
 		spellings:       newDirSpellings(ctx, path, opts),
 		membership:      newDeltaMembership(path, opts.variables),
 		wholeDirOutputs: opts.wholeDirOutputs,
+		inputTime:       opts.inputTime,
 		explain:         explain,
-		checkBase:       checkBase,
+		base:            base,
 	}
 }
 

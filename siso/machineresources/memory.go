@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: The halogenOS Project
+// SPDX-License-Identifier: BSD-3-Clause
+
+package machineresources
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+)
+
+// ReadFreeMemory returns the memory that processes started by this process
+// can still use: the least room left under the memory limit of any cgroup
+// that contains this process, and at most the memory available on the
+// machine. Page cache on the reclaim lists counts as free.
+func (r *Reader) ReadFreeMemory() (Bytes, error) {
+	meminfo, err := r.proc.Meminfo()
+	if err != nil {
+		return 0, fmt.Errorf("could not read /proc/meminfo: %w", err)
+	}
+	if meminfo.MemAvailableBytes == nil {
+		return 0, errors.New("/proc/meminfo has no MemAvailable")
+	}
+	free := Bytes(*meminfo.MemAvailableBytes)
+	for _, dir := range r.cgroupDirs {
+		limit, limited, err := readCgroupLimit(dir)
+		if err != nil {
+			return 0, err
+		}
+		if !limited {
+			continue
+		}
+		used, accounted, err := ReadCgroupUsed(dir)
+		if err != nil {
+			return 0, err
+		}
+		if !accounted {
+			return 0, fmt.Errorf("cgroup %s limits memory without memory.current", dir)
+		}
+		free = min(free, limit-min(limit, used))
+	}
+	return free, nil
+}
+
+// ReadCgroupUsed returns the memory used in the cgroup v2 cgroup in dir,
+// page cache on the reclaim lists left out, and whether the cgroup accounts
+// memory.
+func ReadCgroupUsed(dir string) (Bytes, bool, error) {
+	current, accounted, err := readCgroupValue(filepath.Join(dir, "memory.current"))
+	if err != nil || !accounted {
+		return 0, false, err
+	}
+	var stat memoryStat
+	err = readFlatKeyed(filepath.Join(dir, "memory.stat"), map[string]*uint64{
+		"active_file":   &stat.activeFile,
+		"inactive_file": &stat.inactiveFile,
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return Bytes(current) - min(Bytes(current), stat.reclaimable()), true, nil
+}
+
+// memoryStat contains the fields of memory.stat that the Reader uses.
+type memoryStat struct {
+	activeFile   uint64
+	inactiveFile uint64
+}
+
+// reclaimable returns the page cache on the active and inactive file lists,
+// which the kernel reclaims before it fails an allocation.
+func (s memoryStat) reclaimable() Bytes {
+	return Bytes(s.activeFile + s.inactiveFile)
+}
+
+// readCgroupLimit returns the lower of memory.max and memory.high of the
+// cgroup in dir, and whether either is set.
+func readCgroupLimit(dir string) (Bytes, bool, error) {
+	var limit Bytes
+	limited := false
+	for _, name := range []string{"memory.max", "memory.high"} {
+		n, set, err := readCgroupValue(filepath.Join(dir, name))
+		if err != nil {
+			return 0, false, err
+		}
+		if set && (!limited || Bytes(n) < limit) {
+			limit, limited = Bytes(n), true
+		}
+	}
+	return limit, limited, nil
+}
+
+// ErrNoMemoryLimit reports that no cgroup containing this process limits
+// its memory.
+var ErrNoMemoryLimit = errors.New("no cgroup containing this process limits its memory")
+
+// ErrInterrupted reports that MemoryEvents.Interrupt ended a Wait.
+var ErrInterrupted = errors.New("interrupted")
+
+// OpenMemoryEvents opens the memory.events files of the cgroups that
+// contain this process and limit its memory. The kernel changes such a file
+// each time the memory of the cgroup reaches memory.high or memory.max, so
+// Wait returns when that happens. It returns ErrNoMemoryLimit when no
+// cgroup limits the memory.
+func (r *Reader) OpenMemoryEvents() (*MemoryEvents, error) {
+	var paths []string
+	for _, dir := range r.cgroupDirs {
+		_, limited, err := readCgroupLimit(dir)
+		if err != nil {
+			return nil, err
+		}
+		if limited {
+			paths = append(paths, filepath.Join(dir, "memory.events"))
+		}
+	}
+	if len(paths) == 0 {
+		return nil, ErrNoMemoryLimit
+	}
+	return openMemoryEvents(paths)
+}

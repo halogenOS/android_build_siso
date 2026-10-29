@@ -126,7 +126,9 @@ func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error)
 		chunkBuf := buf[i:min(i+chunkSize, int64(len(buf)))]
 		pos := i
 		eg.Go(func() error {
-			p.sema <- struct{}{}
+			if err := acquire(ctx, p.sema); err != nil {
+				return err
+			}
 			defer func() { <-p.sema }()
 			f, err := os.Open(fname)
 			if err != nil {
@@ -212,7 +214,9 @@ func (p *fileParser) parseChunks(ctx context.Context) error {
 	var eg errgroup.Group
 	for i := range p.chunks {
 		eg.Go(func() error {
-			p.sema <- struct{}{}
+			if err := acquire(ctx, p.sema); err != nil {
+				return err
+			}
 			defer func() { <-p.sema }()
 
 			return p.chunks[i].parseChunk(ctx)
@@ -295,7 +299,9 @@ func (p *fileParser) setup(ctx context.Context) error {
 	for i := range p.chunks {
 		ch := &p.chunks[i]
 		eg.Go(func() error {
-			p.sema <- struct{}{}
+			if err := acquire(ctx, p.sema); err != nil {
+				return err
+			}
 			defer func() { <-p.sema }()
 
 			err := ch.setupInChunk(ctx)
@@ -326,7 +332,9 @@ func (p *fileParser) buildGraph(ctx context.Context) error {
 	for i := range p.chunks {
 		ch := &p.chunks[i]
 		eg.Go(func() error {
-			p.sema <- struct{}{}
+			if err := acquire(ctx, p.sema); err != nil {
+				return err
+			}
 			defer func() { <-p.sema }()
 
 			return ch.buildGraphInChunk(ctx, &p.fileState)
@@ -336,7 +344,9 @@ func (p *fileParser) buildGraph(ctx context.Context) error {
 			for k := range inc {
 				ich := &inc[k]
 				eg.Go(func() error {
-					p.sema <- struct{}{}
+					if err := acquire(ctx, p.sema); err != nil {
+						return err
+					}
 					defer func() { <-p.sema }()
 
 					return ich.buildGraphInChunk(ctx, &p.fileState)
@@ -376,4 +386,20 @@ func (p *fileParser) finalize(ctx context.Context) error {
 	p.state.mergeFileState(&p.fileState)
 	p.chunks = nil
 	return nil
+}
+
+// acquire takes a slot of sema, or returns the cause of ctx once ctx is
+// done, so a cancelled load stops at the next chunk.
+func acquire(ctx context.Context, sema chan struct{}) error {
+	// select picks at random among ready cases, so a free slot would
+	// otherwise win over a done ctx half of the time.
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	select {
+	case sema <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
 }

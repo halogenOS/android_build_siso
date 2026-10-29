@@ -464,6 +464,13 @@ func (g *Graph) Binding(name string) string {
 	return g.globals.nstate.Binding(name)
 }
 
+// ReplaceBinding sets every top-level definition of the binding name to
+// value, which steps use as a literal string. It fails when the top level
+// does not define name.
+func (g *Graph) ReplaceBinding(name, value string) error {
+	return g.globals.nstate.ReplaceBinding(name, value)
+}
+
 // Filenames returns filenames of build manifest (all files loaded by build.ninja).
 func (g *Graph) Filenames() []string {
 	return g.globals.nstate.Filenames()

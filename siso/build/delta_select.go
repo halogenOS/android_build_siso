@@ -42,13 +42,13 @@ func (d *deltaRun) add(ctx context.Context, sched *scheduler, graph Graph, st sc
 
 // finish selects the steps of the delta once the walk is done, and checks
 // every other step against the base build. It fails when steps outside
-// the delta are not current in the base build. Otherwise it relocates the
-// path files and the steps of the delta, marks the outputs of the other
-// steps as sources, and then adds the steps of the delta to the plan of
-// sched.
+// the delta are not current in the base build. Otherwise it sets the
+// variable of the delta input time, relocates the path files and the
+// steps of the delta, marks the outputs of the other steps as sources, and
+// then adds the steps of the delta to the plan of sched.
 func (d *deltaRun) finish(ctx context.Context, sched *scheduler, graph Graph) error {
 	err := d.membership.selectSteps(ctx, graph, func(i int) (deltaVerdict, error) {
-		stale, ok := d.checkBase(ctx, d.steps[i].edge.StepDef)
+		stale, ok := d.base.checkBaseStep(ctx, d.steps[i].edge.StepDef)
 		if !ok {
 			return deltaVerdictOutside, nil
 		}
@@ -62,6 +62,12 @@ func (d *deltaRun) finish(ctx context.Context, sched *scheduler, graph Graph) er
 	}
 	if len(d.needsBase) > 0 {
 		return NeedsBaseBuildError{steps: d.needsBase}
+	}
+	if d.inputTime != nil {
+		err = d.setInputTime(ctx, graph)
+		if err != nil {
+			return err
+		}
 	}
 	err = d.addPathFiles(ctx, graph)
 	if err != nil {
@@ -132,16 +138,22 @@ func (r readsNeedsBaseOutput) explain(ctx context.Context, w io.Writer, path *Pa
 	fmt.Fprintf(w, "%s reads %s, an output of a step that the base build has to build first\n", outname, path.MaybeToWD(ctx, r.input))
 }
 
-// relocateSteps gives the steps in the delta their relocated step
-// definitions, as many at a time as forEachStat allows. It runs after
-// relocatePathFiles.
-func (d *deltaRun) relocateSteps(ctx context.Context, graph Graph) error {
+// stepsInDelta returns the steps in the delta, in the order of the walk.
+func (d *deltaRun) stepsInDelta() []*deltaStep {
 	var inDelta []*deltaStep
 	for i := range d.steps {
 		if d.steps[i].inDelta {
 			inDelta = append(inDelta, &d.steps[i])
 		}
 	}
+	return inDelta
+}
+
+// relocateSteps gives the steps in the delta their relocated step
+// definitions, as many at a time as forEachStat allows. It runs after
+// relocatePathFiles.
+func (d *deltaRun) relocateSteps(ctx context.Context, graph Graph) error {
+	inDelta := d.stepsInDelta()
 	errs := make([]error, len(inDelta))
 	forEachStat(len(inDelta), func(i int) {
 		st := inDelta[i]
@@ -239,11 +251,12 @@ func (d *deltaRun) wholeDirsIn(files []string) []string {
 	return dirs
 }
 
-// writtenByDelta reports whether a step in the delta writes fname, a path
-// below the base dir: fname is a file of the delta, or it lies in the
-// parent directory of a file of the delta that wholeDirOutputs lists.
+// writtenByDelta reports whether a step in the delta writes fname, as a
+// file or as a name: a step in the delta has fname as an output, fname is
+// a file of the delta, or it lies in the parent directory of a file of the
+// delta that wholeDirOutputs lists.
 func (d *deltaRun) writtenByDelta(fname string) bool {
-	if d.relocation.files[fname] {
+	if writer, ok := d.membership.writers[fname]; ok && d.steps[writer].inDelta || d.relocation.files[fname] {
 		return true
 	}
 	for out := range d.wholeDirOutputs {

@@ -5,6 +5,7 @@
 package build
 
 import (
+	"cmp"
 	"container/heap"
 	"context"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/hashfs/osfs"
 	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/sync/throughput"
 	"go.chromium.org/build/siso/ui"
 )
 
@@ -92,6 +94,11 @@ type Graph interface {
 
 	// Binding returns top-level binding
 	Binding(name string) string
+
+	// ReplaceBinding sets every top-level definition of the binding
+	// name to value, which steps use as a literal string. It fails when
+	// the top level does not define name.
+	ReplaceBinding(name, value string) error
 
 	// Filenames returns filenames of build manifest (all files loaded by build.ninja).
 	Filenames() []string
@@ -858,7 +865,7 @@ func (s *scheduler) finish(ctx context.Context, started time.Time) error {
 	s.plan.pushReadyUnlocked()
 	nready := len(s.plan.q) + len(s.plan.ready)
 	npendings := s.plan.npendings
-	err := s.outDirs.wait()
+	err := s.outDirs.wait(ctx)
 	d := time.Since(started)
 	clog.Infof(ctx, "schedule finish pending:%d+ready:%d (node:%d edge:%d) in %s", npendings, nready, len(s.plan.targets), s.visited, d)
 	if d < ui.DurationThreshold {
@@ -1117,6 +1124,8 @@ func suggestTargets(ctx context.Context, sched *scheduler, graph Graph, args ...
 // to minimize mkdir operations.
 // if we create out dirs before each action concurrently,
 // need to check the dir many times and worry about race.
+// run lists the directories while the plan is built, and wait creates
+// them many at a time.
 // TODO: remove this once generator makes sure out dirs in gen time.
 // gn: https://crbug.com/gn/461698357
 // soong: b/461917619
@@ -1125,6 +1134,9 @@ type ensureOutDirs struct {
 	done      chan error
 	err       error
 	knownDirs map[string]struct{}
+	// newDirs are the directories to create, each once, in the order of
+	// the first request for each.
+	newDirs []string
 }
 
 func (e *ensureOutDirs) init() {
@@ -1154,11 +1166,7 @@ func (e *ensureOutDirs) run(ctx context.Context, path *Path) {
 			if found {
 				continue
 			}
-			err := os.MkdirAll(dir, 0755)
-			if err != nil && e.err == nil {
-				e.err = err
-				continue
-			}
+			e.newDirs = append(e.newDirs, dir)
 			e.knownDirs[dir] = struct{}{}
 			dir = filepath.ToSlash(filepath.Dir(dir))
 			for {
@@ -1181,7 +1189,47 @@ func (e *ensureOutDirs) ensure(fname string) {
 	e.req <- fname
 }
 
-func (e *ensureOutDirs) wait() error {
+// wait returns once run has listed the directories of all requests, and
+// then creates them.
+func (e *ensureOutDirs) wait(ctx context.Context) error {
 	close(e.req)
-	return <-e.done
+	if err := <-e.done; err != nil {
+		return err
+	}
+	dirs := deepestDirs(e.newDirs)
+	errs := make([]error, len(dirs))
+	started := time.Now()
+	workers, err := throughput.Run(ctx, "create output dirs", len(dirs), func(_ context.Context, i int) error {
+		errs[i] = os.MkdirAll(dirs[i], 0755)
+		return errs[i]
+	})
+	// Which creation fails first depends on timing. The error of the
+	// directory requested first is returned, so the same failing
+	// directories always give the same error.
+	if err := cmp.Or(append(errs, err)...); err != nil {
+		return err
+	}
+	clog.Infof(ctx, "create output dirs %d in %s workers=%d", len(dirs), time.Since(started), workers)
+	return nil
+}
+
+// deepestDirs returns the directories of dirs that are not a parent of
+// another directory of dirs, in their order in dirs. os.MkdirAll of the
+// returned directories creates all of dirs.
+func deepestDirs(dirs []string) []string {
+	parents := make(map[string]struct{})
+	for _, dir := range dirs {
+		for {
+			pdir := filepath.ToSlash(filepath.Dir(dir))
+			if _, found := parents[pdir]; found || pdir == dir {
+				break
+			}
+			parents[pdir] = struct{}{}
+			dir = pdir
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(dirs), func(dir string) bool {
+		_, found := parents[dir]
+		return found
+	})
 }

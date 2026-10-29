@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"iter"
 	"time"
 
 	log "github.com/golang/glog"
@@ -314,78 +315,108 @@ type inputState struct {
 	err error
 }
 
+// newer reports whether s has a newer input than other, or an input as
+// new whose name sorts first, so the newest input does not depend on the
+// order in which the inputs are visited.
+func (s inputState) newer(other inputState) bool {
+	return s.mtime.After(other.mtime) || s.mtime.Equal(other.mtime) && s.name < other.name
+}
+
 // inputMtime returns the state of the inputs of stepDef.
 func inputMtime(ctx context.Context, b *Builder, stepDef StepDef) inputState {
-	var state inputState
 	ins := stepDef.TriggerInputs(ctx)
 	depsIter, err := stepDef.DepInputs(ctx)
 	if err != nil {
-		state.err = fmt.Errorf("failed to load deps: %w", err)
-		return state
+		return inputState{err: fmt.Errorf("failed to load deps: %w", err)}
 	}
-	appendSeq(ins, depsIter)(func(in string) bool {
-		var mtime time.Time
-		var changed bool
-		v, ok := b.targets.Load(in)
-		if ok {
-			// seen/phony target
-			ts, ok := v.(targetState)
-			if !ok {
-				state.err = fmt.Errorf("unexpected value in b.targets for %s: %T", in, v)
-				return false
-			}
-			if ts.dirtyErr != nil {
-				state.err = fmt.Errorf("input %s: %w", in, ts.dirtyErr)
-				return false
-			}
-			mtime = ts.mtime
-			changed = ts.changed
-		} else {
-			fsys := b.hashFS.FileSystem(ctx, b.path.ExecRoot)
-			fi, err := fsys.Stat(in)
-			if log.V(1) {
-				clog.Infof(ctx, "input %q -> %v", in, err)
-			}
-			for _, fi := range fsys.Visited(fi) {
-				if mtime.Before(fi.ModTime()) {
-					mtime = fi.ModTime()
-				}
-				if !changed {
-					changed = fi.IsChanged()
-				}
-				if len(fi.CmdHash()) > 0 {
-					// generated file.
-					// we don't resolve symlink.
-					// android platform uses dangling
-					// symlink for output, so ignore
-					// Stat error.
-					err = nil
-					break
-				}
-			}
-			if err != nil {
-				b.targets.Store(in, targetState{
-					dirtyErr: err,
-				})
-				state.err = fmt.Errorf("input %s: %w", in, err)
-				return false
-			}
-			b.targets.Store(in, targetState{
-				mtime:   mtime,
-				changed: changed,
-			})
+	return newestInput(ctx, appendSeq(ins, depsIter), func(string) bool { return false }, b.loadUnchangedInput)
+}
+
+// newestInput returns the state of ins, the inputs of a step, with the
+// newest of them that skip does not leave out, from the states that load
+// returns. It stops at the first input that load fails on, with its error.
+func newestInput(ctx context.Context, ins iter.Seq[string], skip func(in string) bool, load func(ctx context.Context, in string) (targetState, error)) inputState {
+	var state inputState
+	for in := range ins {
+		if skip(in) {
+			continue
 		}
-		if state.mtime.Before(mtime) {
-			state.mtime = mtime
-			state.name = in
+		ts, err := load(ctx, in)
+		if err != nil {
+			state.err = err
+			return state
 		}
-		if changed {
-			state.err = fmt.Errorf("input %s: %w", in, errDirty)
-			return false
+		if input := (inputState{name: in, mtime: ts.mtime}); input.newer(state) {
+			state = input
 		}
-		return true
-	})
+	}
 	return state
+}
+
+// loadUnchangedInput returns the state of the input in, like
+// loadTargetState. It fails with errDirty when in has been updated in the
+// build session.
+func (b *Builder) loadUnchangedInput(ctx context.Context, in string) (targetState, error) {
+	ts, err := b.loadTargetState(ctx, in)
+	if err == nil && ts.changed {
+		return targetState{}, fmt.Errorf("input %s: %w", in, errDirty)
+	}
+	return ts, err
+}
+
+// loadTargetState returns the state of the input in: the state recorded
+// for a seen or phony target, or else the newest modification time of the
+// file and of the symlinks that lead to it, which it records. It fails
+// when in has no usable state.
+func (b *Builder) loadTargetState(ctx context.Context, in string) (targetState, error) {
+	v, ok := b.targets.Load(in)
+	if ok {
+		// seen/phony target
+		ts, ok := v.(targetState)
+		if !ok {
+			return targetState{}, fmt.Errorf("unexpected value in b.targets for %s: %T", in, v)
+		}
+		if ts.dirtyErr != nil {
+			return targetState{}, fmt.Errorf("input %s: %w", in, ts.dirtyErr)
+		}
+		return ts, nil
+	}
+	var mtime time.Time
+	var changed bool
+	fsys := b.hashFS.FileSystem(ctx, b.path.ExecRoot)
+	fi, err := fsys.Stat(in)
+	if log.V(1) {
+		clog.Infof(ctx, "input %q -> %v", in, err)
+	}
+	for _, fi := range fsys.Visited(fi) {
+		if mtime.Before(fi.ModTime()) {
+			mtime = fi.ModTime()
+		}
+		if !changed {
+			changed = fi.IsChanged()
+		}
+		if len(fi.CmdHash()) > 0 {
+			// generated file.
+			// we don't resolve symlink.
+			// android platform uses dangling
+			// symlink for output, so ignore
+			// Stat error.
+			err = nil
+			break
+		}
+	}
+	if err != nil {
+		b.targets.Store(in, targetState{
+			dirtyErr: err,
+		})
+		return targetState{}, fmt.Errorf("input %s: %w", in, err)
+	}
+	ts := targetState{
+		mtime:   mtime,
+		changed: changed,
+	}
+	b.targets.Store(in, ts)
+	return ts, nil
 }
 
 func appendSeq(ins []string, iter func(func(string) bool)) func(yield func(string) bool) {

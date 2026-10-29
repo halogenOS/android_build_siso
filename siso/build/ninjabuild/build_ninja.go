@@ -82,7 +82,9 @@ func initNinjaLogWriter(bopts *build.Options, builddir string) error {
 // for build.ninja in main build.ninja file.
 // Even if this assumption failed e.g. soong doesn't have such build rule,
 // Run will rebuild manifest after reading all build.ninja files.
-func CheckManifest(ctx context.Context, filename string, buildPath *build.Path, config *buildconfig.Config, hashFS *hashfs.HashFS, localDepsLog *DepsLog, bopts *build.Options) error {
+// It reports whether it rebuilt the manifest, which makes the Ninja files
+// that were read before the call out of date.
+func CheckManifest(ctx context.Context, filename string, buildPath *build.Path, config *buildconfig.Config, hashFS *hashfs.HashFS, localDepsLog *DepsLog, bopts *build.Options) (bool, error) {
 	started := time.Now()
 	defer func() {
 		ui.Default.PrintLines("")
@@ -94,7 +96,7 @@ func CheckManifest(ctx context.Context, filename string, buildPath *build.Path, 
 	if err != nil {
 		clog.Warningf(ctx, "check build ninja: load %v", err)
 		// will check later with full build ninja in Run.
-		return nil
+		return false, nil
 	}
 	clog.Infof(ctx, "check build ninja: load file in %s", time.Since(started))
 
@@ -105,7 +107,7 @@ func CheckManifest(ctx context.Context, filename string, buildPath *build.Path, 
 	// so it's the earliest and most accurate place to know the builddir and initialize the log.
 	err = initNinjaLogWriter(bopts, builddir)
 	if err != nil {
-		return err
+		return false, err
 	}
 	clog.Infof(ctx, "check build ninja: initialize ninja log in %s", time.Since(started))
 	// zero step config. no remote exec for gn gen?
@@ -118,24 +120,24 @@ func CheckManifest(ctx context.Context, filename string, buildPath *build.Path, 
 		err := hashFS.Refresh(ctx, buildPath.ExecRoot)
 		if err != nil {
 			clog.Warningf(ctx, "%s modified. failed to refresh hashfs %s: %v", filename, time.Since(started), err)
-			return err
+			return false, err
 		}
 		clog.Infof(ctx, "%s modified. refresh hashfs %s", filename, time.Since(started))
-		return nil
+		return true, nil
 	}
 	if errors.Is(err, build.ErrNoTarget) {
 		// android soong doesn't have build target for ninja files.
 		// ignore no target error.
 		clog.Infof(ctx, "no target for %q", filename)
-		return nil
+		return false, nil
 	}
 	if err != nil {
 		// failed to build ninja files.
 		// e.g. failed to run `gn gen` b/481012408
 		clog.Warningf(ctx, "check build ninja: rebuild manifest %v", err)
-		return err
+		return false, err
 	}
-	return nil
+	return false, nil
 }
 
 // Run runs a ninja build.

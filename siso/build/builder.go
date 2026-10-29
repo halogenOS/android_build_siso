@@ -20,7 +20,6 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"runtime/pprof"
 	"slices"
 	"sort"
@@ -196,6 +195,13 @@ type Builder struct {
 	poolSemas map[string]*semaphore.Prioritized
 	localExec localexec.LocalExec
 
+	// localSlotSizer sizes localSema while a build runs. It is nil
+	// when the number of local slots is fixed.
+	localSlotSizer *localSlotSizer
+	// inputReadAhead reads the input files that local steps waiting for
+	// a slot need while a build runs. It is nil before a build starts.
+	inputReadAhead *inputReadAhead
+
 	rewrapSema *semaphore.Prioritized
 
 	fastLocalSema     *semaphore.Semaphore
@@ -324,16 +330,8 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		logger.Infof("strict remote.  no fastlocal, no local fallback")
 		opts.Limits.FastLocal = 0
 	}
-	// On many cores machine, it would hit default max thread limit = 10000.
-	// Usually, it would require 1/3 of stepLimit threads (cache miss case?).
-	// For safe, sets 1/2 of stepLimit for max threads. b/325565625
-	maxThreads := opts.Limits.Step / 2
-	if maxThreads > 10000 {
-		debug.SetMaxThreads(maxThreads)
-	} else {
-		maxThreads = 10000
-	}
-	logger.Infof("numcpu=%d threads:%d - limits=%#v", numCPU, maxThreads, opts.Limits)
+	runtimex.RaiseThreadLimit(opts.Limits.threadLimit())
+	logger.Infof("numcpu=%d threads:%d - limits=%#v", numCPU, runtimex.ThreadLimit(), opts.Limits)
 	logger.Infof("correlated_invocations_id: %s", opts.JobID)
 	logger.Infof("tool_invocation_id: %s", opts.ID)
 
@@ -404,6 +402,9 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		rebuildManifest:       opts.RebuildManifest,
 		UploadBuildNinjaFiles: opts.UploadBuildNinjaFiles,
 		lastFailureTargets:    make(map[string]struct{}),
+	}
+	if opts.Limits.LocalSizing != nil {
+		b.localSlotSizer = newLocalSlotSizer(b.localSema, *opts.Limits.LocalSizing)
 	}
 	for _, t := range opts.LastFailureTargets {
 		b.lastFailureTargets[t] = struct{}{}
@@ -591,6 +592,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 	}
 	sort.Strings(pools)
 	b.poolSemas = make(map[string]*semaphore.Prioritized)
+	var sizedPools []sizedPool
 	for _, k := range pools {
 		v := stepLimits[k]
 		name := "pool=" + k
@@ -600,13 +602,23 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 			s := strings.Split(name, "_")
 			name = "pool=" + s[len(s)-2]
 		}
-		// No matter what pools you specify, ninja will never run more concurrent jobs than the default parallelism,
-		if v > localLimit {
-			v = localLimit
-		}
-		b.poolSemas[k] = semaphore.NewPrioritized(name, v)
-		clog.Infof(ctx, "limit %s -> %s=%d", k, name, v)
+		pool := sizedPool{depth: v}
+		pool.slots = semaphore.NewPrioritized(name, pool.slotsFor(localLimit))
+		b.poolSemas[k] = pool.slots
+		sizedPools = append(sizedPools, pool)
+		clog.Infof(ctx, "limit %s -> %s=%d", k, name, pool.slots.Capacity())
 	}
+	if b.localSlotSizer != nil {
+		b.localSlotSizer.start(ctx, sizedPools)
+		defer b.localSlotSizer.stop(ctx)
+	}
+	readAhead, readAheadErr := startInputReadAhead(ctx, b.path.ExecRoot)
+	if readAheadErr != nil {
+		clog.Infof(ctx, "input files of local steps are not read ahead: %v", readAheadErr)
+	} else {
+		defer readAhead.stop()
+	}
+	b.inputReadAhead = readAhead
 
 	var mftime time.Time
 	if b.rebuildManifest != "" {

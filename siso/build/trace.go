@@ -372,9 +372,10 @@ func (te *traceEvents) traceSemaphore(t time.Time, sema semaphore.Monitorable, r
 			Pid:  sisoSemaPid,
 			Tid:  sisoTid,
 			Args: map[string]any{
-				"queue": sema.NumWaits(),
-				"serv":  sema.NumServs(),
-				"rate":  rate,
+				"queue":    sema.NumWaits(),
+				"serv":     sema.NumServs(),
+				"rate":     rate,
+				"capacity": sema.Capacity(),
 			},
 		},
 	}
