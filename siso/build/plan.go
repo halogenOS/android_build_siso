@@ -244,12 +244,17 @@ func (pq *priorityQueue) Pop() any {
 
 // schedulerOption is scheduler option.
 type schedulerOption struct {
-	NumTargets   int
-	Path         *Path
-	HashFS       *hashfs.HashFS
-	Prepare      bool
-	EnableTrace  bool
-	KnownWeights map[Target]int
+	NumTargets  int
+	Path        *Path
+	HashFS      *hashfs.HashFS
+	Prepare     bool
+	EnableTrace bool
+
+	// StepWeight, if non-nil, returns the intrinsic weight for a non-phony
+	// step; values < 1 are clamped to 1. When nil, non-phony steps have
+	// weight 1.
+	StepWeight func(*Step) int
+
 	// Selector selects the steps that the scheduler adds to the plan.
 	Selector stepSelector
 }
@@ -314,6 +319,8 @@ type scheduler struct {
 	outDirs ensureOutDirs
 
 	plan *plan
+
+	stepWeight func(*Step) int
 
 	// number of steps scheduled.
 	total int
@@ -725,14 +732,9 @@ func newScheduler(ctx context.Context, opt schedulerOption) *scheduler {
 	targets := make([]targetInfo, opt.NumTargets)
 	for i := range opt.NumTargets {
 		// Default weight is 1.
-		// If there is a known weight, it will be overridden.
+		// If StepWeight is set, non-phony steps override this in addStep.
 		// If the target is phony, it will be set to 0 during scheduling.
 		targets[i].weight = 1
-	}
-	for t, w := range opt.KnownWeights {
-		if t >= 0 && int(t) < len(targets) {
-			targets[t].weight = w
-		}
 	}
 	return &scheduler{
 		path:   opt.Path,
@@ -743,6 +745,7 @@ func newScheduler(ctx context.Context, opt schedulerOption) *scheduler {
 			targets:       targets,
 			targetsSorted: make([]Target, 0, opt.NumTargets),
 		},
+		stepWeight:        opt.StepWeight,
 		prepare:           opt.Prepare,
 		prepareHeaderOnly: prepareHeaderOnly,
 		enableTrace:       opt.EnableTrace,
@@ -913,15 +916,15 @@ func (s *scheduler) addStep(ctx context.Context, step *Step, graph Graph, target
 			s.plan.targets[output].weight = 0
 		}
 	} else {
-		var stepWeight int
+		stepWeight := 1
+		if s.stepWeight != nil {
+			stepWeight = max(s.stepWeight(step), 1)
+		}
 		// don't add output for phony targets. https://crbug.com/1517575
 		for _, output := range step.outputs {
 			s.plan.targets[output].output = true
-			stepWeight = max(stepWeight, s.plan.targets[output].weight)
-			s.outDirs.ensure(s.selector.outputPath(targetPath(ctx, graph, output)))
-		}
-		for _, output := range step.outputs {
 			s.plan.targets[output].weight = stepWeight
+			s.outDirs.ensure(s.selector.outputPath(targetPath(ctx, graph, output)))
 		}
 	}
 	if log.V(1) {
