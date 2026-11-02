@@ -96,8 +96,8 @@ func (d *deltaRun) newestInputOfDelta(ctx context.Context, graph Graph) inputSta
 
 // newestInputOf returns the state of the files that def, a step in the
 // delta, reads and that no step in the delta writes. Before its first run
-// def has no recorded deps, and its trigger inputs alone count then. Its
-// order-only inputs never count.
+// and once its output no longer matches its recorded deps, its trigger
+// inputs alone count. Its order-only inputs never count.
 func (d *deltaRun) newestInputOf(ctx context.Context, def StepDef) inputState {
 	reads, _, err := recordedReads(ctx, def)
 	if err != nil {

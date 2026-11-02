@@ -196,7 +196,8 @@ func (m *deltaMembership) firstOutput(ctx context.Context, i int) string {
 
 // readInputs returns the files that the command of def reads: its trigger
 // inputs and its recorded deps. When its deps are missing, as before its
-// first run, its inputs and its order-only inputs stand in for them.
+// first run, or stale, as when its output is gone, its inputs and its
+// order-only inputs stand in for them.
 func readInputs(ctx context.Context, def StepDef) (iter.Seq[string], error) {
 	reads, depsRecorded, err := recordedReads(ctx, def)
 	switch {
@@ -209,12 +210,13 @@ func readInputs(ctx context.Context, def StepDef) (iter.Seq[string], error) {
 }
 
 // recordedReads returns the trigger inputs and the recorded deps of def,
-// and whether def has recorded deps. Its deps are missing before its first
-// run, and then the result has only its trigger inputs.
+// and whether def has deps that still describe its output. Its deps are
+// missing before its first run and stale once its output no longer matches
+// them, and then the result has only its trigger inputs.
 func recordedReads(ctx context.Context, def StepDef) (reads iter.Seq[string], depsRecorded bool, err error) {
 	deps, err := def.DepInputs(ctx)
 	switch {
-	case errors.Is(err, ErrMissingDeps):
+	case errors.Is(err, ErrMissingDeps), errors.Is(err, ErrStaleDeps):
 		return slices.Values(def.TriggerInputs(ctx)), false, nil
 	case err != nil:
 		return nil, false, fmt.Errorf("could not read the deps: %w", err)
