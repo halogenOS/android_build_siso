@@ -84,6 +84,9 @@ type HashFS struct {
 	// nil is not set (last build failed).
 	// []string{} is set (last build succeeded without explicit target requested).
 	buildTargets []string
+	// targetsChanged is set when a finished build sets build targets
+	// that differ from those loaded with the state.
+	targetsChanged bool
 
 	// loaded if state is loaded.
 	loaded atomic.Bool
@@ -101,6 +104,10 @@ type HashFS struct {
 
 	// trigger for SetState background goroutine finish.
 	setStateCh chan error
+
+	// stateSaved is closed once New has saved the state found by the
+	// check of the disk and has opened the journal.
+	stateSaved chan struct{}
 
 	// records missing outputs to make hashfs non-clean when missing
 	// outputs exists, so trigger rebuilds b/374179435
@@ -173,26 +180,23 @@ func New(ctx context.Context, opt Option) (*HashFS, error) {
 			fsys.base = newBaseState(base)
 			setState = mergeBaseState(fstate, base, opt.OutputDir)
 		}
-		if err := fsys.SetState(ctx, setState); err != nil {
-			return nil, err
-		}
-		if reconciled {
-			// Save fstate to make it base state for next journaling.
-			err := Save(ctx, fstate, opt)
-			if err != nil {
-				clog.Errorf(ctx, "Failed to save reconciled fs state in %s: %v", opt.StateFile, err)
+		fsys.stateSaved = make(chan struct{})
+		fsys.journal.opened = make(chan struct{})
+		err = fsys.setState(ctx, setState, func(ctx context.Context, kept *pb.State) {
+			defer close(fsys.stateSaved)
+			// With the kept entries saved, the next run does not
+			// check the dropped files again, also when this run
+			// stops before Close saves.
+			if len(kept.Entries) < len(setState.Entries) || reconciled {
+				err := Save(ctx, kept, opt)
+				if err != nil {
+					clog.Errorf(ctx, "Failed to save checked fs state in %s: %v", opt.StateFile, err)
+				}
 			}
-		}
-		err = os.Remove(journalFile)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			clog.Warningf(ctx, "Failed to remove journal: %v", err)
-		}
-
-		f, err := os.Create(journalFile)
+			fsys.journal.open(ctx, journalFile)
+		})
 		if err != nil {
-			clog.Warningf(ctx, "Failed to create fs state journal: %v", err)
-		} else {
-			fsys.journal.w = f
+			return nil, err
 		}
 	}
 	go fsys.digester.start(ctx)
@@ -257,6 +261,7 @@ func (hfs *HashFS) SetBuildTargets(ctx context.Context, buildTargets []string, s
 		clog.Infof(ctx, "set no build targets")
 		return
 	}
+	hfs.targetsChanged = hfs.buildTargets == nil || !slices.Equal(hfs.buildTargets, buildTargets)
 	hfs.buildTargets = make([]string, len(buildTargets))
 	copy(hfs.buildTargets, buildTargets)
 	clog.Infof(ctx, "set build targets=%q", hfs.buildTargets)
@@ -270,16 +275,20 @@ func (hfs *HashFS) Close(ctx context.Context) error {
 	if hfs.opt.StateFile == "" {
 		return nil
 	}
+	// The save of the checked state has to finish first, or it could
+	// replace the state saved below.
+	<-hfs.stateSaved
 	err := hfs.journal.Close()
 	if err != nil {
 		clog.Warningf(ctx, "Failed to close journal %v", err)
 	}
 	clog.Infof(ctx, "close journal")
-	if hfs.clean.Load() || !hfs.loaded.Load() || (hfs.opt.DeferDigest && hfs.loaded.Load() && hfs.journal.n == 0) || len(hfs.taintedFiles) > 0 {
+	unchanged := !hfs.targetsChanged && (hfs.clean.Load() || (hfs.opt.DeferDigest && hfs.journal.n == 0))
+	if unchanged || !hfs.loaded.Load() || len(hfs.taintedFiles) > 0 {
 		// don't update fs state when there are tainted files.
-		// - if state is clean, state matches between memory and disk, so no need to save
+		// - if state is clean and the build targets are the saved ones, state matches between memory and disk, so no need to save
 		// - if state is not loaded, memory state is incomplete, so should not save.
-		// - if defer digest, state is loaded and no updates (i.e. 0 journal entries), no need to save.
+		// - if defer digest, state is loaded, no updates (i.e. 0 journal entries) and the same build targets, no need to save.
 		// - if it uses tainted files, should not save.
 		clog.Warningf(ctx, "not save state clean=%t loaded=%t journal:%d tainted:%d", hfs.clean.Load(), hfs.loaded.Load(), hfs.journal.n, len(hfs.taintedFiles))
 		return nil

@@ -854,8 +854,36 @@ func (ies *initialEntryStates) info() string {
 		len(ies.missingDigests))
 }
 
+// keptState returns loaded with only the entries that the check kept.
+// When the check dropped entries, it has no build targets, so a run
+// that stops after the check is not taken for a finished build.
+func (ies *initialEntryStates) keptState(loaded *pb.State) *pb.State {
+	kept := &pb.State{
+		LastChecked:    loaded.LastChecked,
+		MissingOutputs: loaded.MissingOutputs,
+		MissingDigests: loaded.MissingDigests,
+	}
+	for i := range ies.alloc {
+		if es := &ies.alloc[i]; es.ftype != "" {
+			kept.Entries = append(kept.Entries, es.ent)
+		}
+	}
+	if len(kept.Entries) == len(loaded.Entries) {
+		kept.BuildTargets = loaded.BuildTargets
+	}
+	return kept
+}
+
 // SetState sets states to the HashFS.
 func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
+	return hfs.setState(ctx, state, nil)
+}
+
+// setState sets states to the HashFS. Once the check of the disk is
+// done, afterCheck gets the state of the kept entries. It runs in the
+// background at the same time as store, and both end before WaitReady
+// returns.
+func (hfs *HashFS) setState(ctx context.Context, state *pb.State, afterCheck func(context.Context, *pb.State)) error {
 	start := time.Now()
 
 	octx := ctx // preserve original ctx
@@ -916,35 +944,44 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 	go func() {
 		ctx := octx // use ctx without logw.
 		defer close(hfs.setStateCh)
-		// name is sorted in state.Entries.
-
-		// store dir early.
-		// otherwise, flaky confirm no-op failure
-		// for step that outputs dir and dir/file.
-		// i.e. if dir/file is stored before dir,
-		// dir/file's cmdhash etc will be lost.
-		err := initial.storeDirs(ctx, hfs)
-		if err != nil {
-			hfs.clean.Store(false)
-			hfs.setStateCh <- err
-			return
+		var checked sync.WaitGroup
+		if afterCheck != nil {
+			checked.Go(func() { afterCheck(ctx, initial.keptState(state)) })
 		}
-		err = initial.storeNonDirs(ctx, hfs)
-		if err != nil {
-			hfs.clean.Store(false)
-			hfs.setStateCh <- err
-			return
-		}
-		hfs.loaded.Store(true)
-		clog.Infof(ctx, "set state done: clean:%t loaded:true: %s", hfs.clean.Load(), time.Since(start))
-		if hfs.opt.DeferDigest {
-			clog.Infof(ctx, "deferred stat missing_digests=%d", len(state.MissingDigests))
-		} else {
-			initial.triggerDigestCalculation(ctx, hfs)
-		}
-		hfs.setStateCh <- nil
+		err := hfs.store(ctx, initial, state, start)
+		checked.Wait()
+		hfs.setStateCh <- err
 	}()
 	clog.Infof(ctx, "load state done: %s tainted:%d prevGenerated:%d %s", initial.info(), len(hfs.taintedFiles), len(hfs.previouslyGeneratedFiles), time.Since(start))
+	return nil
+}
+
+// store stores the entries that the check kept in hfs.
+func (hfs *HashFS) store(ctx context.Context, initial *initialEntryStates, state *pb.State, start time.Time) error {
+	// name is sorted in state.Entries.
+
+	// store dir early.
+	// otherwise, flaky confirm no-op failure
+	// for step that outputs dir and dir/file.
+	// i.e. if dir/file is stored before dir,
+	// dir/file's cmdhash etc will be lost.
+	err := initial.storeDirs(ctx, hfs)
+	if err != nil {
+		hfs.clean.Store(false)
+		return err
+	}
+	err = initial.storeNonDirs(ctx, hfs)
+	if err != nil {
+		hfs.clean.Store(false)
+		return err
+	}
+	hfs.loaded.Store(true)
+	clog.Infof(ctx, "set state done: clean:%t loaded:true: %s", hfs.clean.Load(), time.Since(start))
+	if hfs.opt.DeferDigest {
+		clog.Infof(ctx, "deferred stat missing_digests=%d", len(state.MissingDigests))
+	} else {
+		initial.triggerDigestCalculation(ctx, hfs)
+	}
 	return nil
 }
 
@@ -1304,12 +1341,37 @@ func (hfs *HashFS) journalEntry(ctx context.Context, fname string, e *entry) {
 }
 
 type journalWriter struct {
+	// opened is closed by open. Write waits for it, so no entry is lost
+	// before the journal is open. It is nil without a journal.
+	opened chan struct{}
+
 	mu sync.Mutex
 	w  io.WriteCloser
 	n  int
 }
 
+// open starts a new journal in fname, in place of the journal of an
+// earlier run.
+func (w *journalWriter) open(ctx context.Context, fname string) {
+	defer close(w.opened)
+	err := os.Remove(fname)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		clog.Warningf(ctx, "Failed to remove journal: %v", err)
+	}
+	f, err := os.Create(fname)
+	if err != nil {
+		clog.Warningf(ctx, "Failed to create fs state journal: %v", err)
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.w = f
+}
+
 func (w *journalWriter) Write(buf []byte) (int, error) {
+	if w.opened != nil {
+		<-w.opened
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.w == nil {
