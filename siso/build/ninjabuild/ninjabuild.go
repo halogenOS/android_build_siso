@@ -620,7 +620,7 @@ func (g *Graph) CleanDead(ctx context.Context) (int, int, error) {
 	started := time.Now()
 	var deads []string
 	dir := filepath.Join(g.globals.path.ExecRoot, g.globals.path.Dir)
-	genFiles := g.globals.hashFS.PreviouslyGeneratedFiles()
+	genFiles := g.globals.hashFS.PreviouslyGeneratedFiles(ctx)
 	for _, genFile := range genFiles {
 		rel, err := filepath.Rel(dir, genFile)
 		if err != nil {

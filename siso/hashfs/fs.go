@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -104,6 +105,10 @@ type HashFS struct {
 
 	// trigger for SetState background goroutine finish.
 	setStateCh chan error
+
+	// pending are the entries of the state not checked yet, nil when
+	// setState checks every entry.
+	pending *pendingEntries
 
 	// stateSaved is closed once New has saved the state found by the
 	// check of the disk and has opened the journal.
@@ -269,7 +274,9 @@ func (hfs *HashFS) SetBuildTargets(ctx context.Context, buildTargets []string, s
 
 // Close closes the HashFS.
 // Persists current state in opt.StateFile.
-func (hfs *HashFS) Close(ctx context.Context) error {
+// It also returns the first error of a check on first use.
+func (hfs *HashFS) Close(ctx context.Context) (err error) {
+	defer func() { err = errors.Join(err, hfs.pending.err()) }()
 	clog.Infof(ctx, "fs close")
 	hfs.digester.stop(ctx)
 	if hfs.opt.StateFile == "" {
@@ -278,7 +285,7 @@ func (hfs *HashFS) Close(ctx context.Context) error {
 	// The save of the checked state has to finish first, or it could
 	// replace the state saved below.
 	<-hfs.stateSaved
-	err := hfs.journal.Close()
+	err = hfs.journal.Close()
 	if err != nil {
 		clog.Warningf(ctx, "Failed to close journal %v", err)
 	}
@@ -306,29 +313,45 @@ func (hfs *HashFS) Close(ctx context.Context) error {
 }
 
 // IsClean returns whether hashfs is clean for buildTargets (i.e. sync with local disk).
-func (hfs *HashFS) IsClean(buildTargets []string) bool {
-	if !hfs.clean.Load() {
-		return false
-	}
+// It checks every entry of the state not checked yet.
+func (hfs *HashFS) IsClean(ctx context.Context, buildTargets []string) bool {
 	// we distinguish nil vs []string{}.
-	if hfs.buildTargets == nil {
+	if !hfs.clean.Load() || hfs.buildTargets == nil || !slices.Equal(hfs.buildTargets, buildTargets) {
 		return false
 	}
-	return slices.Equal(hfs.buildTargets, buildTargets)
+	if err := hfs.pending.checkAll(ctx); err != nil {
+		clog.Warningf(ctx, "not clean, the check of every entry failed: %v", err)
+		return false
+	}
+	return hfs.clean.Load()
 }
 
 // PreviouslyGeneratedFiles returns a list of generated files
 // (i.e. has cmdhash) in the previous builds.
+// It checks every entry of the state not checked yet.
 // It will reset internal data, so next call will return nil
-func (hfs *HashFS) PreviouslyGeneratedFiles() []string {
+func (hfs *HashFS) PreviouslyGeneratedFiles(ctx context.Context) []string {
+	hfs.checkAll(ctx)
 	p := hfs.previouslyGeneratedFiles
 	hfs.previouslyGeneratedFiles = nil
 	return p
 }
 
 // TaintedFiles returns a list of manually modified generated files.
-func (hfs *HashFS) TaintedFiles() []string {
+// It checks every entry of the state not checked yet.
+func (hfs *HashFS) TaintedFiles(ctx context.Context) []string {
+	hfs.checkAll(ctx)
 	return hfs.taintedFiles
+}
+
+// checkAll checks every entry of the state not checked yet. A failed
+// check leaves the lists of files incomplete, and Close returns the
+// error.
+func (hfs *HashFS) checkAll(ctx context.Context) {
+	if err := hfs.pending.checkAll(ctx); err != nil {
+		clog.Warningf(ctx, "failed to check every entry: %v", err)
+		hfs.pending.recordErr(err)
+	}
 }
 
 // AddMissingOutput adds a missing output.
@@ -397,6 +420,9 @@ func (hfs *HashFS) dirLookup(ctx context.Context, root, fname string) (*entry, s
 	if e.directory == nil {
 		return nil, fname, nil, false
 	}
+	if beforeAccess := hfs.directory.beforeAccess; beforeAccess != nil {
+		beforeAccess(ctx, makeFullpath(root, fname))
+	}
 	e, dir, resolved, ok := e.directory.lookupEntry(ctx, fname)
 	if ok {
 		return e, fname, dir, true
@@ -421,6 +447,18 @@ func (hfs *HashFS) dirStoreAndNotify(ctx context.Context, fullname string, e *en
 		f(ctx, &FileInfo{fname: fullname, e: ee})
 	}
 	return nil
+}
+
+// CheckStored checks the stored entries for fnames, relative to root,
+// against the disk at the same time, where the build has not looked them
+// up yet. A caller that then looks them up one after another, such as
+// the up-to-date check for a step with many inputs, finds them checked
+// and does not wait for the disk once per name.
+func (hfs *HashFS) CheckStored(ctx context.Context, root string, fnames iter.Seq[string]) error {
+	if hfs.pending.remaining() == 0 {
+		return nil
+	}
+	return hfs.pending.checkNamesOnWorkerPool(ctx, root, fnames)
 }
 
 // Stat returns a FileInfo at root/fname.
@@ -537,7 +575,12 @@ func (hfs *HashFS) ReadDir(ctx context.Context, root, name string) (dents []DirE
 		}()
 	}
 	dname := makeFullpath(root, name)
-	e, dname, _, ok := hfs.directory.lookup(ctx, dname)
+	hfs.pending.checkFolder(ctx, dname)
+	e, resolved, _, ok := hfs.directory.lookup(ctx, dname)
+	if resolved != dname {
+		hfs.pending.checkFolder(ctx, resolved)
+		dname = resolved
+	}
 	if !ok {
 		e = newLocalEntry()
 		e.init(ctx, dname, hfs.executables, hfs.OS)
@@ -880,13 +923,10 @@ func (hfs *HashFS) Remove(ctx context.Context, root, fname string) error {
 	}
 	hfs.clean.Store(false)
 	fname = makeFullpath(root, fname)
-	lready := make(chan bool, 1)
-	lready <- true
-	e := &entry{
-		lready: lready,
-		err:    fs.ErrNotExist,
-	}
-	_, err := hfs.directory.store(ctx, fname, e)
+	var err error
+	hfs.removeTree(ctx, fname, func() {
+		_, err = hfs.directory.store(ctx, fname, newErrorEntry(fs.ErrNotExist))
+	})
 	clog.Infof(ctx, "remove %s: %v", fname, err)
 	return err
 }
@@ -903,13 +943,10 @@ func (hfs *HashFS) RemoveAll(ctx context.Context, root, name string) error {
 	if err == nil {
 		err = fs.ErrNotExist
 	}
-	lready := make(chan bool, 1)
-	lready <- true
-	e := &entry{
-		lready: lready,
-		err:    err,
-	}
-	_, err = hfs.directory.store(ctx, name, e)
+	e := newErrorEntry(err)
+	hfs.removeTree(ctx, name, func() {
+		_, err = hfs.directory.store(ctx, name, e)
+	})
 	e.mu.Lock()
 	eErr := e.err
 	e.mu.Unlock()
@@ -917,11 +954,31 @@ func (hfs *HashFS) RemoveAll(ctx context.Context, root, name string) error {
 	return err
 }
 
+// removeTree removes name and everything in it from memory with remove.
+// It first discards the unchecked entries of the state at and below the
+// name that name resolves to, so remove does not check them only to
+// drop them.
+func (hfs *HashFS) removeTree(ctx context.Context, name string, remove func()) {
+	if hfs.pending.remaining() > 0 {
+		resolved := name
+		if _, dir, _, ok := hfs.directory.lookup(ctx, filepath.Dir(name)); ok {
+			resolved = filepath.ToSlash(filepath.Join(dir, filepath.Base(name)))
+		}
+		hfs.pending.discard(resolved)
+	}
+	remove()
+}
+
+// delete forgets the entry of name and everything in it.
+func (hfs *HashFS) delete(ctx context.Context, name string) {
+	hfs.removeTree(ctx, name, func() { hfs.directory.delete(ctx, name) })
+}
+
 // Forget forgets cached entry for inputs under root.
 func (hfs *HashFS) Forget(ctx context.Context, root string, inputs []string) {
 	for _, fname := range inputs {
 		fullname := makeFullpath(root, fname)
-		hfs.directory.delete(ctx, fullname)
+		hfs.delete(ctx, fullname)
 	}
 }
 
@@ -967,7 +1024,7 @@ func (hfs *HashFS) ForgetMissingsInDir(ctx context.Context, root, dir string) {
 			_, err := hfs.OS.Lstat(ctx, fullname)
 			if errors.Is(err, fs.ErrNotExist) {
 				clog.Infof(ctx, "forget missing %s", fullname)
-				hfs.directory.delete(ctx, fullname)
+				hfs.delete(ctx, fullname)
 				continue
 			}
 		}
@@ -1008,7 +1065,7 @@ func (hfs *HashFS) ForgetMissings(ctx context.Context, root string, inputs []str
 			_, err := hfs.OS.Lstat(ctx, fullname)
 			if errors.Is(err, fs.ErrNotExist) {
 				clog.Infof(ctx, "forget missing %s", fullname)
-				hfs.directory.delete(ctx, fullname)
+				hfs.delete(ctx, fullname)
 				continue
 			}
 			fi, err := hfs.Stat(ctx, root, fname)
@@ -1487,17 +1544,17 @@ func (hfs *HashFS) RetrieveUpdateEntriesFromLocal(ctx context.Context, root stri
 		lfi, err := hfs.OS.Lstat(ctx, fullname)
 		if errors.Is(err, fs.ErrNotExist) {
 			clog.Warningf(ctx, "missing local %s: %v", fname, err)
-			hfs.directory.delete(ctx, fullname)
+			hfs.delete(ctx, fullname)
 			continue
 		} else if err != nil {
 			clog.Warningf(ctx, "failed to access local %s: %v", fname, err)
-			hfs.directory.delete(ctx, fullname)
+			hfs.delete(ctx, fullname)
 			continue
 		}
 		if !lfi.IsDir() {
 			// forget old entries unless dir.
 			// need to keep dir to keep other files in the dir.
-			hfs.directory.delete(ctx, fullname)
+			hfs.delete(ctx, fullname)
 		}
 		ent := UpdateEntry{
 			Name:    fname,
@@ -1614,7 +1671,7 @@ func (hfs *HashFS) Flush(ctx context.Context, execRoot string, files []string) e
 			// be wrong, so should delete from the hashfs.
 			if code := status.Code(err); code == codes.NotFound {
 				clog.Warningf(ctx, "flush failed. delete %s from hashfs: %v", fname, err)
-				hfs.directory.delete(ctx, fname)
+				hfs.delete(ctx, fname)
 			}
 			return err
 		})
@@ -1692,6 +1749,16 @@ type entry struct {
 	d         digest.Digest
 	dch       chan struct{} // wait for digest computation
 	directory *directory
+}
+
+// newErrorEntry returns an entry whose every lookup fails with err.
+func newErrorEntry(err error) *entry {
+	lready := make(chan bool, 1)
+	lready <- true
+	return &entry{
+		lready: lready,
+		err:    err,
+	}
 }
 
 func newLocalEntry() *entry {
@@ -2185,6 +2252,12 @@ type directory struct {
 
 	// isRoot is true if its' the root directory of the hashfs.
 	isRoot bool
+
+	// beforeAccess, set only in the root directory, is called with each
+	// name before a lookup, store or delete of it. HashFS sets it to
+	// check the entries of the state on first use. It is nil when
+	// unused.
+	beforeAccess func(ctx context.Context, name string)
 }
 
 func (d *directory) String() string {
@@ -2213,6 +2286,9 @@ type pathElements struct {
 func (d *directory) lookup(ctx context.Context, fname string) (*entry, string, *directory, bool) {
 	// expect d.isRoot == true
 	for range maxSymlinks {
+		if d.beforeAccess != nil {
+			d.beforeAccess(ctx, fname)
+		}
 		e, dir, resolved, ok := d.lookupEntry(ctx, fname)
 		if e != nil || dir != nil {
 			return e, fname, dir, ok
@@ -2266,7 +2342,25 @@ func (d *directory) lookupEntry(ctx context.Context, fname string) (*entry, *dir
 var errRootSymlink = errors.New("symlink resolved from root")
 
 func (d *directory) store(ctx context.Context, fname string, e *entry) (*entry, error) {
+	return d.storeResolving(ctx, fname, e, d.beforeAccess)
+}
+
+// storeChecked stores e, the checked entry of the state for fname. The
+// check of fname calls it inside the sync.Once of the entry, so the
+// entry is stored without the hook, which would check that same entry
+// again.
+func (d *directory) storeChecked(ctx context.Context, fname string, e *entry) (*entry, error) {
+	return d.storeResolving(ctx, fname, e, nil)
+}
+
+// storeResolving stores e at fname, or at the name that symlinks on
+// fname resolve to. It calls beforeStore, if set, with each name before
+// it stores at it.
+func (d *directory) storeResolving(ctx context.Context, fname string, e *entry, beforeStore func(context.Context, string)) (*entry, error) {
 	for range maxSymlinks {
+		if beforeStore != nil {
+			beforeStore(ctx, fname)
+		}
 		ent, resolved, err := d.storeEntry(ctx, fname, e)
 		if resolved != "" {
 			if !d.isRoot {

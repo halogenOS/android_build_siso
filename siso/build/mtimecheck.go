@@ -329,7 +329,11 @@ func inputMtime(ctx context.Context, b *Builder, stepDef StepDef) inputState {
 	if err != nil {
 		return inputState{err: fmt.Errorf("failed to load deps: %w", err)}
 	}
-	return newestInput(ctx, appendSeq(ins, depsIter), func(string) bool { return false }, b.loadUnchangedInput)
+	inputs := appendSeq(ins, depsIter)
+	if err := b.hashFS.CheckStored(ctx, b.path.ExecRoot, inputs); err != nil {
+		return inputState{err: fmt.Errorf("failed to check the stored inputs: %w", err)}
+	}
+	return newestInput(ctx, inputs, func(string) bool { return false }, b.loadUnchangedInput)
 }
 
 // newestInput returns the state of ins, the inputs of a step, with the
@@ -419,10 +423,10 @@ func (b *Builder) loadTargetState(ctx context.Context, in string) (targetState, 
 	return ts, nil
 }
 
-func appendSeq(ins []string, iter func(func(string) bool)) func(yield func(string) bool) {
+func appendSeq(ins []string, deps iter.Seq[string]) iter.Seq[string] {
 	// ins should be unique inputs.
-	// iter (deps log) should also be unique inputs,
-	// but input in iter may be duplicated with input in ins.
+	// deps (deps log) should also be unique inputs,
+	// but input in deps may be duplicated with input in ins.
 	seen := make(map[string]bool, len(ins))
 	return func(yield func(string) bool) {
 		for _, in := range ins {
@@ -431,7 +435,7 @@ func appendSeq(ins []string, iter func(func(string) bool)) func(yield func(strin
 				return
 			}
 		}
-		iter(func(in string) bool {
+		deps(func(in string) bool {
 			if seen[in] {
 				return true
 			}

@@ -221,7 +221,7 @@ func recordedReads(ctx context.Context, def StepDef) (reads iter.Seq[string], de
 	case err != nil:
 		return nil, false, fmt.Errorf("could not read the deps: %w", err)
 	}
-	return iter.Seq[string](appendSeq(def.TriggerInputs(ctx), deps)), true, nil
+	return appendSeq(def.TriggerInputs(ctx), deps), true, nil
 }
 
 // UnorderedReadError is an error of a build that selects the steps of a

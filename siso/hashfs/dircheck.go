@@ -39,8 +39,9 @@ type dirInfo interface {
 // checkedDir is a directory that contains entries of the state, or
 // directories that do.
 type checkedDir struct {
-	name   string
-	parent *checkedDir // nil for the root directory
+	name    string
+	parent  *checkedDir   // nil for the root directory
+	subdirs []*checkedDir // the directories in this one
 	// entries are the entries of the state in the directory.
 	entries []*entryState
 	// recorded is the entry of the state for the directory itself, nil
@@ -51,12 +52,34 @@ type checkedDir struct {
 	// directory. It is nil when the check did not get it.
 	info fs.FileInfo
 
-	open    sync.Once
+	// mu guards the open directory. The first lookup counted in the
+	// directory opens it, and the last one closes it. A lookup counted
+	// after that opens it again.
+	mu     sync.Mutex
+	opened bool
+	// dir and openErr are set by dirLookup.open and kept until the last
+	// counted lookup releases the directory.
 	dir     dirInfo // nil when the directory could not be opened
 	openErr error
-	// unchecked counts the checks in the directory that have not
-	// finished. The last one closes dir.
-	unchecked atomic.Int64
+	// unchecked counts the lookups in the directory that have not
+	// finished.
+	unchecked int64
+
+	// aboveChecked is set once the check on first use has checked the
+	// recorded entries of this directory and of the directories above.
+	aboveChecked atomic.Bool
+	// belowChecked runs the check on first use of every entry below
+	// this directory, when the directory is missing on the disk.
+	belowChecked sync.Once
+}
+
+// subtree returns d and every directory below it, top down.
+func (d *checkedDir) subtree() []*checkedDir {
+	dirs := []*checkedDir{d}
+	for i := 0; i < len(dirs); i++ {
+		dirs = append(dirs, dirs[i].subdirs...)
+	}
+	return dirs
 }
 
 // checkedDirs are the directories of the entries of the state and of
@@ -100,6 +123,7 @@ func (g *checkedDirs) add(name string) *checkedDir {
 	g.list = append(g.list, d)
 	if parent := filepath.Dir(name); parent != name {
 		d.parent = g.add(parent)
+		d.parent.subdirs = append(d.parent.subdirs, d)
 	}
 	return d
 }
@@ -160,10 +184,17 @@ func (g *checkedDirs) nameChecks(alloc []entryState) []nameCheck {
 	}
 	for _, check := range checks {
 		if check.dir != nil {
-			check.dir.unchecked.Add(1)
+			check.dir.count(1)
 		}
 	}
 	return checks
+}
+
+// count counts n lookups in d, each of which ends with dirLookup.release.
+func (d *checkedDir) count(n int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.unchecked += n
 }
 
 // dirFallbacks counts the directories that could not be opened and the
@@ -173,55 +204,51 @@ type dirFallbacks struct {
 	entries atomic.Int64
 }
 
-// dirCheck updates the entries of the state from the disk, relative to
-// their open directory where it can.
-type dirCheck struct {
-	dirs *checkedDirs
-	// di is nil when fsm cannot check names relative to an open
-	// directory. dirs is then empty.
+// dirLookup looks names up relative to their open directory where fsm
+// can, and by their full path otherwise.
+type dirLookup struct {
+	// di is nil when fsm cannot look names up relative to an open
+	// directory.
 	di dirInfoer
-	// fsm checks a name by its full path.
-	fsm FileInfoer
-	// update updates the entry from what lstat returned for it.
-	update    func(ctx context.Context, es *entryState, fi fs.FileInfo, err error) error
+	// fsm looks a name up by its full path.
+	fsm       FileInfoer
 	fallbacks dirFallbacks
 }
 
-// run runs one check of dirs.nameChecks.
-func (c *dirCheck) run(ctx context.Context, check nameCheck) error {
-	if check.dir == nil {
-		fi, err := c.fsm.FileInfo(ctx, check.es.ent)
-		return c.update(ctx, check.es, fi, err)
+func newDirLookup(fsm FileInfoer) *dirLookup {
+	l := &dirLookup{fsm: fsm}
+	if di, ok := fsm.(dirInfoer); ok {
+		l.di = di
 	}
-	d := check.dir
-	d.open.Do(func() {
-		d.dir, d.openErr = c.di.openDir(d.name)
-		if d.openErr != nil {
-			c.fallBack(ctx, d)
-		}
-	})
-	defer c.finish(ctx, d)
-	if check.es == nil {
-		return nil
-	}
-	fi, err := c.lstat(ctx, check)
-	if check.records != nil && err == nil {
-		check.records.info = fi
-	}
-	return c.update(ctx, check.es, fi, err)
+	return l
 }
 
-// lstat returns what os.Lstat returns for the entry of check.
-func (c *dirCheck) lstat(ctx context.Context, check nameCheck) (fs.FileInfo, error) {
-	d := check.dir
+// open opens d for the lookups counted in it, unless it is open already.
+func (l *dirLookup) open(ctx context.Context, d *checkedDir) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.opened {
+		return
+	}
+	d.opened = true
+	d.dir, d.openErr = l.di.openDir(d.name)
+	if d.openErr != nil {
+		l.fallBack(ctx, d)
+	}
+}
+
+// lstat returns what os.Lstat returns for es, which lies in d, as a lookup
+// counted in d.
+func (l *dirLookup) lstat(ctx context.Context, d *checkedDir, es *entryState) (fs.FileInfo, error) {
+	l.open(ctx, d)
 	switch {
 	case d.dir != nil:
-		return d.dir.lstat(filepath.Base(check.es.ent.Name))
+		return d.dir.lstat(filepath.Base(es.ent.Name))
 	case errors.Is(d.openErr, syscall.ENOENT):
 		// A directory that does not exist has no names in it.
-		return nil, &fs.PathError{Op: "lstat", Path: check.es.ent.Name, Err: syscall.ENOENT}
+		return nil, &fs.PathError{Op: "lstat", Path: es.ent.Name, Err: syscall.ENOENT}
 	default:
-		return c.fsm.FileInfo(ctx, check.es.ent)
+		return l.fsm.FileInfo(ctx, es.ent)
 	}
 }
 
@@ -229,35 +256,86 @@ func (c *dirCheck) lstat(ctx context.Context, check nameCheck) (fs.FileInfo, err
 // full path, and logs why when the open failed for an unexpected reason.
 // ENOENT is expected for a directory that does not exist, and ENOTDIR for
 // a symlink to a directory and for a file.
-func (c *dirCheck) fallBack(ctx context.Context, d *checkedDir) {
+func (l *dirLookup) fallBack(ctx context.Context, d *checkedDir) {
 	if errors.Is(d.openErr, syscall.ENOENT) {
 		return
 	}
-	c.fallbacks.dirs.Add(1)
-	c.fallbacks.entries.Add(int64(len(d.entries)))
+	l.fallbacks.dirs.Add(1)
+	l.fallbacks.entries.Add(int64(len(d.entries)))
 	if !errors.Is(d.openErr, syscall.ENOTDIR) {
 		clog.Warningf(ctx, "check %d files in %s by full path: %v", len(d.entries), d.name, d.openErr)
 	}
+}
+
+// release ends one lookup counted in d. The last one closes d, after
+// beforeClose, when not nil, has read the open directory.
+func (l *dirLookup) release(ctx context.Context, d *checkedDir, beforeClose func(dirInfo)) {
+	d.mu.Lock()
+	d.unchecked--
+	if d.unchecked > 0 {
+		d.mu.Unlock()
+		return
+	}
+	dir := d.dir
+	d.opened, d.dir, d.openErr = false, nil, nil
+	d.mu.Unlock()
+	if dir == nil {
+		return
+	}
+	if beforeClose != nil {
+		beforeClose(dir)
+	}
+	if err := dir.Close(); err != nil {
+		clog.Warningf(ctx, "Failed to close %s: %v", d.name, err)
+	}
+}
+
+// dirCheck updates the entries of the state from the disk, relative to
+// their open directory where it can.
+type dirCheck struct {
+	// dirs is empty when lookup cannot look names up relative to an open
+	// directory.
+	dirs   *checkedDirs
+	lookup *dirLookup
+	// update updates the entry from what lstat returned for it.
+	update func(ctx context.Context, es *entryState, fi fs.FileInfo, err error) error
+}
+
+// run runs one check of dirs.nameChecks.
+func (c *dirCheck) run(ctx context.Context, check nameCheck) error {
+	if check.dir == nil {
+		fi, err := c.lookup.fsm.FileInfo(ctx, check.es.ent)
+		return c.update(ctx, check.es, fi, err)
+	}
+	d := check.dir
+	defer c.finish(ctx, d)
+	if check.es == nil {
+		// finish gets the info of d from the open directory.
+		c.lookup.open(ctx, d)
+		return nil
+	}
+	fi, err := c.lookup.lstat(ctx, d, check.es)
+	if check.records != nil && err == nil {
+		check.records.info = fi
+	}
+	return c.update(ctx, check.es, fi, err)
 }
 
 // finish ends one check in d. The last check gets the info of d when d
 // has no recorded entry, because the update may remove stale files in d,
 // and closes d.
 func (c *dirCheck) finish(ctx context.Context, d *checkedDir) {
-	if d.unchecked.Add(-1) > 0 || d.dir == nil {
-		return
-	}
-	if d.recorded == nil {
-		fi, err := d.dir.info()
+	c.lookup.release(ctx, d, func(dir dirInfo) {
+		if d.recorded != nil {
+			return
+		}
+		fi, err := dir.info()
 		if err != nil {
 			clog.Warningf(ctx, "failed to stat %q: %v", d.name, err)
-		} else {
-			d.info = fi
+			return
 		}
-	}
-	if err := d.dir.Close(); err != nil {
-		clog.Warningf(ctx, "Failed to close %s: %v", d.name, err)
-	}
+		d.info = fi
+	})
 }
 
 // dirLevels are directories to store, bucketed by the number of

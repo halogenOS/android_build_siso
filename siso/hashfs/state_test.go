@@ -447,7 +447,7 @@ func TestState_BadDirEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WaitReady=%v; want nil", err)
 	}
-	if hashFS.IsClean([]string{}) {
+	if hashFS.IsClean(ctx, []string{}) {
 		t.Error("IsClean=true; want false")
 	}
 	st = hashFS.State(ctx)

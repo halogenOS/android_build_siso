@@ -513,13 +513,14 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	}
 
 	lastFailed := hasLastFailedTargets(c.stateDir)
-	isClean := hashFS.IsClean(targets)
-	clog.Infof(ctx, "hashfs loaderr: %v clean: %t (%q) last failed: %t", hashFSErr, isClean, targets, lastFailed)
+	clog.Infof(ctx, "hashfs loaderr: %v last failed: %t", hashFSErr, lastFailed)
 	// In prepare mode for ide_query, it won't record .siso_failed_targets
 	// and won't match with .siso_fs_state.
 	// in this case, don't shortcut noop build, but better to check
 	// build graph again.
-	if !c.clobber && c.fastNop && !c.dryRun && !c.debugMode.Explain && c.subtool != "cleandead" && !c.prepare && hashFSErr == nil && isClean && !lastFailed {
+	// IsClean comes last, as it checks every file of the fs state.
+	if !c.clobber && c.fastNop && !c.dryRun && !c.debugMode.Explain && c.subtool != "cleandead" && !c.prepare && hashFSErr == nil && !lastFailed && hashFS.IsClean(ctx, targets) {
+		clog.Infof(ctx, "hashfs clean (%q)", targets)
 		// TODO: better to check digest of .siso_fs_state?
 		return stats, errNothingToDo
 	}
@@ -549,7 +550,7 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	}
 	// TODO(b/286501388): init concurrently for .siso_config/.siso_filegroups, build.ninja.
 	if c.fsopt.KeepTainted {
-		tainted := hashFS.TaintedFiles()
+		tainted := hashFS.TaintedFiles(ctx)
 		if len(tainted) == 0 {
 			ui.Default.Warningf("%s", ui.SGR(ui.Yellow, "no tainted generated files:\n"))
 		} else if len(tainted) < 5 {
@@ -824,6 +825,7 @@ func (c *Command) setupHashFS(ctx context.Context, buildPath *build.Path, ds bui
 	}
 
 	c.fsopt.FSMonitor = initFSMonitor(ctx, buildPath.ExecRoot)
+	c.fsopt.CheckOnFirstUse = true
 
 	spin := ui.Default.NewSpinner()
 	spin.Start("loading fs state")

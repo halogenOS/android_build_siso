@@ -64,6 +64,11 @@ type Option struct {
 
 	KeepTainted bool // keep manually modified generated file
 
+	// CheckOnFirstUse checks each entry of the state against the disk
+	// when the build first looks it up, instead of all of them in New.
+	// Entries never looked up are saved as they were loaded.
+	CheckOnFirstUse bool
+
 	DeferDigest bool // defer digest calculation to speed up nop build.
 
 	// BaseStateFile is the state file of a base build that this build
@@ -372,6 +377,11 @@ type entryState struct {
 
 	prevGenerated bool // if file is generated output of build step.
 	tainted       bool // if file is generated, but modified locally.
+
+	// check runs the check on first use of pendingEntries, or drops
+	// the entry unchecked. stage is set once either is done.
+	check sync.Once
+	stage atomic.Pointer[checkStage]
 }
 
 // initialEntryStates initializes file entries from *pb.State and local disk.
@@ -395,6 +405,10 @@ type initialEntryStates struct {
 
 	// outputDir is the only directory to change files in, if set.
 	outputDir string
+
+	// checkOnFirstUse is set when each entry is checked when the build
+	// first looks it up.
+	checkOnFirstUse bool
 
 	// counters
 	neq         atomic.Int64
@@ -447,7 +461,16 @@ func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]string, []
 	if err != nil {
 		return nil, nil, err
 	}
-	var previouslyGeneratedFiles, taintedFiles []string
+	previouslyGeneratedFiles, taintedFiles := ies.generatedAndTainted()
+	clog.Infof(ctx, "update from disk %s: checks=%d dirs=%d, checked by full path after a failed open: dirs=%d entries=%d", time.Since(started), len(checks), len(check.dirs.list), check.lookup.fallbacks.dirs.Load(), check.lookup.fallbacks.entries.Load())
+	clog.Infof(ctx, "update from disk workers=%d", workers)
+	return previouslyGeneratedFiles, taintedFiles, nil
+
+}
+
+// generatedAndTainted returns the names of the checked entries that
+// steps generated, and of those modified locally.
+func (ies *initialEntryStates) generatedAndTainted() (previouslyGeneratedFiles, taintedFiles []string) {
 	for i := range ies.alloc {
 		es := &ies.alloc[i]
 		if es.prevGenerated {
@@ -457,18 +480,14 @@ func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]string, []
 			taintedFiles = append(taintedFiles, es.ent.Name)
 		}
 	}
-	clog.Infof(ctx, "update from disk %s: checks=%d dirs=%d, checked by full path after a failed open: dirs=%d entries=%d", time.Since(started), len(checks), len(check.dirs.list), check.fallbacks.dirs.Load(), check.fallbacks.entries.Load())
-	clog.Infof(ctx, "update from disk workers=%d", workers)
-	return previouslyGeneratedFiles, taintedFiles, nil
-
+	return previouslyGeneratedFiles, taintedFiles
 }
 
 // newDirCheck returns the check of the entries of the state, grouped
 // by directory when fsm can check names relative to an open directory.
 func (ies *initialEntryStates) newDirCheck() *dirCheck {
-	c := &dirCheck{dirs: &checkedDirs{}, fsm: ies.fsm, update: ies.updateEntry}
-	if di, ok := ies.fsm.(dirInfoer); ok {
-		c.di = di
+	c := &dirCheck{dirs: &checkedDirs{}, lookup: newDirLookup(ies.fsm), update: ies.updateEntry}
+	if c.lookup.di != nil {
 		c.dirs = groupByDir(ies.alloc)
 	}
 	return c
@@ -655,7 +674,7 @@ func (ies *initialEntryStates) initSymlink(ctx context.Context, es *entryState) 
 
 // initFile initializes as a file.
 func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi fs.FileInfo) {
-	if es.prevGenerated && es.et != entryEqLocal && !ies.dirty.Load() {
+	if es.prevGenerated && es.et != entryEqLocal && ies.reconcilesMtime() {
 		// mtime differ for generated file?
 		// check digest is the same and fix mtime if it matches.
 		// don't reconcile for source (non-generated file),
@@ -674,6 +693,15 @@ func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi 
 			clog.Warningf(ctx, "failed to reconcile mtime %q digest %s(stat) != %s(local) err: %v", es.ent.Name, es.e.d, data.Digest(), err)
 		}
 	}
+}
+
+// reconcilesMtime reports whether the check compares the digest of a
+// generated file whose mtime differs from the state. The full check
+// stops once any entry is dirty. A check on first use decides each entry
+// alone, so the result does not depend on which entries were checked
+// before.
+func (ies *initialEntryStates) reconcilesMtime() bool {
+	return ies.checkOnFirstUse || !ies.dirty.Load()
 }
 
 // handleModTime handles modtime difference between *pb.Entry and fi (local disk).
@@ -746,8 +774,10 @@ func (ies *initialEntryStates) handleAfterLocal(ctx context.Context, es *entrySt
 		ies.ninvalidate.Add(1)
 		return nil
 	}
-	if !ies.mayChangeOnDisk(es.ent.Name) {
+	if ies.checkOnFirstUse || !ies.mayChangeOnDisk(es.ent.Name) {
 		// A stale local file is still on disk, so the entry is dropped.
+		// A check on first use runs during the build, so it does not
+		// delete a file that a running step may read.
 		es.ftype = ""
 		ies.ninvalidate.Add(1)
 		return nil
@@ -854,15 +884,22 @@ func (ies *initialEntryStates) info() string {
 		len(ies.missingDigests))
 }
 
+// withoutTargets returns state without its build targets.
+func withoutTargets(state *pb.State) *pb.State {
+	return &pb.State{
+		Entries:        state.Entries,
+		LastChecked:    state.LastChecked,
+		MissingOutputs: state.MissingOutputs,
+		MissingDigests: state.MissingDigests,
+	}
+}
+
 // keptState returns loaded with only the entries that the check kept.
 // When the check dropped entries, it has no build targets, so a run
 // that stops after the check is not taken for a finished build.
 func (ies *initialEntryStates) keptState(loaded *pb.State) *pb.State {
-	kept := &pb.State{
-		LastChecked:    loaded.LastChecked,
-		MissingOutputs: loaded.MissingOutputs,
-		MissingDigests: loaded.MissingDigests,
-	}
+	kept := withoutTargets(loaded)
+	kept.Entries = make([]*pb.Entry, 0, len(loaded.Entries))
 	for i := range ies.alloc {
 		if es := &ies.alloc[i]; es.ftype != "" {
 			kept.Entries = append(kept.Entries, es.ent)
@@ -879,11 +916,13 @@ func (hfs *HashFS) SetState(ctx context.Context, state *pb.State) error {
 	return hfs.setState(ctx, state, nil)
 }
 
-// setState sets states to the HashFS. Once the check of the disk is
-// done, afterCheck gets the state of the kept entries. It runs in the
+// setState sets states to the HashFS. Once the entries are set, afterSet
+// gets the state that matches them: the state of the kept entries after
+// the check of the disk, or every loaded entry without build targets
+// when entries are checked on first use. After the check, it runs in the
 // background at the same time as store, and both end before WaitReady
 // returns.
-func (hfs *HashFS) setState(ctx context.Context, state *pb.State, afterCheck func(context.Context, *pb.State)) error {
+func (hfs *HashFS) setState(ctx context.Context, state *pb.State, afterSet func(context.Context, *pb.State)) error {
 	start := time.Now()
 
 	octx := ctx // preserve original ctx
@@ -926,8 +965,14 @@ func (hfs *HashFS) setState(ctx context.Context, state *pb.State, afterCheck fun
 	initial.osfs = hfs.OS
 	initial.keepTainted = hfs.opt.KeepTainted
 	initial.outputDir = hfs.opt.OutputDir
+	initial.checkOnFirstUse = hfs.checksOnFirstUse()
 
 	initial.prepare(ctx, state)
+	if initial.checkOnFirstUse {
+		hfs.indexState(octx, initial, state, afterSet)
+		clog.Infof(ctx, "load state done, check on first use: entries:%d %s", len(initial.alloc), time.Since(start))
+		return nil
+	}
 
 	var err error
 	hfs.previouslyGeneratedFiles, hfs.taintedFiles, err = initial.updateFromDisk(ctx)
@@ -945,8 +990,8 @@ func (hfs *HashFS) setState(ctx context.Context, state *pb.State, afterCheck fun
 		ctx := octx // use ctx without logw.
 		defer close(hfs.setStateCh)
 		var checked sync.WaitGroup
-		if afterCheck != nil {
-			checked.Go(func() { afterCheck(ctx, initial.keptState(state)) })
+		if afterSet != nil {
+			checked.Go(func() { afterSet(ctx, initial.keptState(state)) })
 		}
 		err := hfs.store(ctx, initial, state, start)
 		checked.Wait()
@@ -954,6 +999,34 @@ func (hfs *HashFS) setState(ctx context.Context, state *pb.State, afterCheck fun
 	}()
 	clog.Infof(ctx, "load state done: %s tainted:%d prevGenerated:%d %s", initial.info(), len(hfs.taintedFiles), len(hfs.previouslyGeneratedFiles), time.Since(start))
 	return nil
+}
+
+// checksOnFirstUse reports whether setState leaves the check of each
+// entry to the first lookup. -fs_keep_tainted needs the tainted files
+// before the first step. The scan of the file monitor and its clock
+// token belong to the check of every entry.
+func (hfs *HashFS) checksOnFirstUse() bool {
+	return hfs.opt.CheckOnFirstUse && !hfs.opt.KeepTainted && hfs.opt.FSMonitor == nil
+}
+
+// indexState makes the root directory check each entry of initial when
+// the build first looks it up.
+func (hfs *HashFS) indexState(ctx context.Context, initial *initialEntryStates, state *pb.State, afterSet func(context.Context, *pb.State)) {
+	hfs.previouslyGeneratedFiles = nil
+	hfs.taintedFiles = nil
+	hfs.pending = newPendingEntries(initial, hfs)
+	hfs.directory.beforeAccess = hfs.pending.ensure
+	// Only the missing outputs and digests count until the first check.
+	hfs.clean.Store(initial.clean())
+	hfs.loaded.Store(true)
+	if !hfs.opt.DeferDigest {
+		go initial.triggerDigestCalculation(ctx, hfs)
+	}
+	if afterSet != nil {
+		// Without build targets, a run that stops before Close is not
+		// taken for a finished build.
+		go afterSet(ctx, withoutTargets(state))
+	}
 }
 
 // store stores the entries that the check kept in hfs.
@@ -1107,6 +1180,9 @@ func Save(ctx context.Context, state *pb.State, opts Option) error {
 func (hfs *HashFS) State(ctx context.Context) *pb.State {
 	started := time.Now()
 	state := &pb.State{}
+	// Taken before the walk, so an entry checked during the walk is
+	// found by the walk or saved as loaded.
+	unchecked := hfs.pending.unchecked()
 	type d struct {
 		name string
 		dir  *directory
@@ -1229,6 +1305,7 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 			}
 		}
 	}
+	state.Entries = appendUnchecked(state.Entries, unchecked)
 	if hfs.opt.FSMonitor != nil {
 		token, err := hfs.opt.FSMonitor.ClockToken(ctx)
 		if err != nil {

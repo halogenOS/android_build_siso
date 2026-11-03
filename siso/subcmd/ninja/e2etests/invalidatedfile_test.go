@@ -189,7 +189,7 @@ func TestBuild_InvalidatedBuildNinja(t *testing.T) {
 		if err != nil {
 			t.Fatalf("hfs.WaitReady %v", err)
 		}
-		if hfs.IsClean([]string{"out"}) {
+		if hfs.IsClean(ctx, []string{"out"}) {
 			t.Errorf("hfs.IsClean=true; want false")
 		}
 	}()

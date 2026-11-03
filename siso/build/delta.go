@@ -344,7 +344,7 @@ func (d *deltaRun) deleteOldOutputs(ctx context.Context) error {
 	for fname := range d.relocation.files {
 		current[absFromExecRoot(d.path.ExecRoot, d.relocation.PathInDeltaDir(fname))] = true
 	}
-	for _, fname := range d.hashFS.PreviouslyGeneratedFiles() {
+	for _, fname := range d.hashFS.PreviouslyGeneratedFiles(ctx) {
 		if !hashfs.InDir(fname, deltaDir) || current[fname] {
 			continue
 		}
