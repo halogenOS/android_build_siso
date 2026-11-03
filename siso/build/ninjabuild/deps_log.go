@@ -27,6 +27,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/reapi/digest"
 	"go.chromium.org/build/siso/toolsupport/ninjautil"
+	"go.chromium.org/build/siso/ui"
 )
 
 // DepsLogState is a state of a deps log entry.
@@ -97,7 +98,15 @@ func checkDepsLogState(ctx context.Context, hashFS *hashfs.HashFS, bpath *build.
 type DepsLog struct {
 	fname string
 
+	// loaded is closed once a deps log from LoadDepsLog has loaded or
+	// failed to load. It is nil for a deps log that loaded before it
+	// was returned.
+	loaded chan struct{}
+	// loadErr is why LoadDepsLog failed.
+	loadErr error
+
 	// either is active, non-nil. other is nil.
+	// both are nil when LoadDepsLog failed.
 	legacy  *ninjautil.DepsLog
 	depsLog *depsLog
 }
@@ -127,6 +136,38 @@ func NewDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
 	}
 	clog.Infof(ctx, "use deps_log %s in %s", fname, time.Since(started))
 	return d, nil
+}
+
+// LoadDepsLog reads or creates the deps log in fname like NewDepsLog,
+// in a goroutine. It returns at once, and each method waits until the
+// load is done. When the load fails, the methods return its error, and
+// the steps that need recorded deps run again.
+func LoadDepsLog(ctx context.Context, fname string) *DepsLog {
+	d := &DepsLog{
+		fname:  fname,
+		loaded: make(chan struct{}),
+	}
+	go func() {
+		defer close(d.loaded)
+		loaded, err := NewDepsLog(ctx, fname)
+		if err != nil {
+			d.loadErr = fmt.Errorf("deps log %s did not load: %w", fname, err)
+			ui.Default.Errorf("%v. Steps with recorded deps run again and record nothing. Fix the file or remove it.\n", d.loadErr)
+			return
+		}
+		d.legacy = loaded.legacy
+		d.depsLog = loaded.depsLog
+	}()
+	return d
+}
+
+// wait returns once the deps log has loaded, with the error of a load
+// that failed.
+func (d *DepsLog) wait() error {
+	if d.loaded != nil {
+		<-d.loaded
+	}
+	return d.loadErr
 }
 
 // ReadDepsLog reads the deps log in fname without writing to it.
@@ -178,6 +219,7 @@ func (d *DepsLog) recompactIfNeeded(ctx context.Context) error {
 
 // Reset resets deps log, so recorded entries is available for RetrievePaths/IDs.
 func (d *DepsLog) Reset() {
+	_ = d.wait() // a deps log that did not load has nothing to reset
 	switch {
 	case d.depsLog != nil:
 		d.depsLog.Reset()
@@ -188,6 +230,9 @@ func (d *DepsLog) Reset() {
 
 // Close closes the deps log.
 func (d *DepsLog) Close() error {
+	if err := d.wait(); err != nil {
+		return err
+	}
 	switch {
 	case d.depsLog != nil:
 		return d.depsLog.Close()
@@ -199,6 +244,9 @@ func (d *DepsLog) Close() error {
 
 // RetrievePaths returns deps log for the output, converting from id to path.
 func (d *DepsLog) RetrievePaths(ctx context.Context, output string) ([]string, DepsLogKey, error) {
+	if err := d.wait(); err != nil {
+		return nil, DepsLogKey{}, err
+	}
 	switch {
 	case d.depsLog != nil:
 		return d.depsLog.RetrievePaths(ctx, output)
@@ -215,6 +263,9 @@ func (d *DepsLog) RetrievePaths(ctx context.Context, output string) ([]string, D
 
 // RetrieveIDs returns deps log for the output.
 func (d *DepsLog) RetrieveIDs(ctx context.Context, out string) ([]int, DepsLogKey, error) {
+	if err := d.wait(); err != nil {
+		return nil, DepsLogKey{}, err
+	}
 	switch {
 	case d.depsLog != nil:
 		return d.depsLog.RetrieveIDs(ctx, out)
@@ -231,6 +282,9 @@ func (d *DepsLog) RetrieveIDs(ctx context.Context, out string) ([]int, DepsLogKe
 
 // CheckKey checks DepsLogKey is valid with hashFS.
 func (d *DepsLog) CheckKey(ctx context.Context, hashFS *hashfs.HashFS, bpath *build.Path, key DepsLogKey) (DepsLogState, error) {
+	if err := d.wait(); err != nil {
+		return DepsLogStale, err
+	}
 	switch {
 	case d.depsLog != nil:
 		if key.Digest.IsZero() {
@@ -249,6 +303,7 @@ func (d *DepsLog) CheckKey(ctx context.Context, hashFS *hashfs.HashFS, bpath *bu
 
 // NumPaths returns number of paths read at startup time.
 func (d *DepsLog) NumPaths() int {
+	_ = d.wait() // a deps log that did not load has no paths
 	switch {
 	case d.depsLog != nil:
 		return d.depsLog.NumPaths()
@@ -260,6 +315,9 @@ func (d *DepsLog) NumPaths() int {
 
 // Path returns pathname for path id.
 func (d *DepsLog) Path(id int) (string, error) {
+	if err := d.wait(); err != nil {
+		return "", err
+	}
 	switch {
 	case d.depsLog != nil:
 		return d.depsLog.Path(id)
@@ -273,6 +331,9 @@ func (d *DepsLog) Path(id int) (string, error) {
 // Returns whether any deps were updated.
 // TODO(b/374196367): record digest of output.
 func (d *DepsLog) Record(ctx context.Context, key DepsLogKey, deps []string) (bool, error) {
+	if err := d.wait(); err != nil {
+		return false, err
+	}
 	switch {
 	case d.depsLog != nil:
 		return d.depsLog.Record(ctx, key, deps)
@@ -284,6 +345,7 @@ func (d *DepsLog) Record(ctx context.Context, key DepsLogKey, deps []string) (bo
 
 // RecordedTargets returns a list of targets that have deps log.
 func (d *DepsLog) RecordedTargets() []string {
+	_ = d.wait() // a deps log that did not load has no targets
 	switch {
 	case d.depsLog != nil:
 		return d.depsLog.RecordedTargets()

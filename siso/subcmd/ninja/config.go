@@ -533,7 +533,8 @@ func (c *Command) enableOfflineMode(ctx context.Context) {
 	c.reproxyAddr = ""
 }
 
-// initDepsLog loads the dependency log file (`.siso_deps`).
+// initDepsLog starts loading the dependency log file (`.siso_deps`) in
+// the background.
 // It will recompact the log if necessary.
 func initDepsLog(ctx context.Context, stateDir string, depsLogFile string) (*ninjabuild.DepsLog, error) {
 	depsLogPath := filepath.Join(stateDir, depsLogFile)
@@ -542,12 +543,7 @@ func initDepsLog(ctx context.Context, stateDir string, depsLogFile string) (*nin
 		clog.Warningf(ctx, "failed to mkdir for deps log: %v", err)
 		return nil, err
 	}
-	depsLog, err := ninjabuild.NewDepsLog(ctx, depsLogPath)
-	if err != nil {
-		clog.Warningf(ctx, "failed to load deps log: %v", err)
-		return nil, err
-	}
-	return depsLog, nil
+	return ninjabuild.LoadDepsLog(ctx, depsLogPath), nil
 }
 
 // initBuildOpts initializes the `build.Options` struct by collecting

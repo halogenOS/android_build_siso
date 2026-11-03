@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -235,14 +236,17 @@ func NewGraph(ctx context.Context, fname string, nstate *ninjautil.State, config
 
 // depsSource is a deps log with the cache of its paths by path id.
 type depsSource struct {
-	log   *DepsLog
-	paths []atomic.Pointer[depsPath]
+	log *DepsLog
+	// paths returns the cache, made once the deps log has loaded.
+	paths func() []atomic.Pointer[depsPath]
 }
 
 func newDepsSource(log *DepsLog) depsSource {
 	return depsSource{
-		log:   log,
-		paths: make([]atomic.Pointer[depsPath], log.NumPaths()),
+		log: log,
+		paths: sync.OnceValue(func() []atomic.Pointer[depsPath] {
+			return make([]atomic.Pointer[depsPath], log.NumPaths())
+		}),
 	}
 }
 

@@ -504,13 +504,13 @@ func depInputs(ctx context.Context, s *StepDef, recorded stepDeps) (iter.Seq[str
 			return nil, fmt.Errorf("%w: no outputs", build.ErrMissingDeps)
 		}
 		depsLog := recorded.source.log
-		depsPaths := recorded.source.paths
 		var key DepsLogKey
 		var depIDs []int
 		depIDs, key, err = depsLog.RetrieveIDs(ctx, out)
 		if err != nil {
 			return nil, fmt.Errorf("%w: failed to lookup deps log %s: %w", build.ErrMissingDeps, out, err)
 		}
+		depsPaths := recorded.source.paths()
 		state, err := depsLog.CheckKey(ctx, s.globals.hashFS, s.globals.path, key)
 		if log.V(1) {
 			clog.Infof(ctx, "depslog %s: %s %d", out, state, len(deps))

@@ -434,16 +434,12 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 		return stats, err
 	}
 
-	var eg, reeg, baseEg errgroup.Group
-	var localDepsLog *ninjabuild.DepsLog
-	eg.Go(func() error {
-		depsLog, err := initDepsLog(ctx, c.stateDir, c.depsLogFile)
-		if err != nil {
-			return err
-		}
-		localDepsLog = depsLog
-		return nil
-	})
+	var reeg, baseEg errgroup.Group
+	// Steps that read no recorded deps start before the deps log has loaded.
+	localDepsLog, err := initDepsLog(ctx, c.stateDir, c.depsLogFile)
+	if err != nil {
+		return stats, err
+	}
 	var baseDepsLog *ninjabuild.DepsLog
 	if c.deltaMode != nil && c.deltaMode.ContinuesBaseBuild() {
 		baseEg.Go(func() error {
@@ -544,12 +540,9 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	defer done(&finalErr)
 	limits := c.computeLimits(ctx)
 	bopts := c.initBuildOpts(ctx, projectID, buildPath, config, ds, hashFS, limits, traceExporter, logWriters)
-	spin.Start("loading/recompacting deps log")
-	err = eg.Wait()
-	spin.Stop(err)
-	if localDepsLog != nil {
-		defer localDepsLog.Close()
-	}
+	// Close waits for the load, so a run that returns earlier leaves
+	// the load to end with the process.
+	defer localDepsLog.Close()
 	err = baseEg.Wait()
 	if err != nil {
 		return stats, err
