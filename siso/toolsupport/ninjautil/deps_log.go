@@ -21,6 +21,7 @@ import (
 	log "github.com/golang/glog"
 
 	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/runtimex"
 )
 
 // DepsLog is an in-memory representation of ninja's depslog.
@@ -121,28 +122,26 @@ func readDepsRecord(ctx context.Context, buf []byte, size int, depsLogPaths []st
 	//   output path mtime_lo
 	//   output path mtime_hi
 	//   input path id, ...
-	rec := make([]int32, size/4)
-	err := binary.Read(bytes.NewReader(buf[:size]), binary.LittleEndian, rec)
-	if log.V(3) {
-		clog.Infof(ctx, "deps record=%v: %v", rec, err)
+	const headerSize = 3 * 4
+	if size < headerSize {
+		return -1, nil, fmt.Errorf("deps record of %d bytes is shorter than its %d-byte header", size, headerSize)
 	}
-	if err != nil {
-		return -1, nil, err
-	}
-	outID := rec[0]
-	mtimeLo := rec[1]
-	mtimeHi := rec[2]
-	mtime := int64(uint32(mtimeHi))<<32 | int64(uint32(mtimeLo))
-	rec = rec[3:]
-	deps := &depsRecord{mtime: mtime, inputs: make([]int, 0, len(rec))}
-	for _, id := range rec {
+	le := binary.LittleEndian
+	outID := int32(le.Uint32(buf[0:]))
+	mtime := int64(le.Uint32(buf[8:]))<<32 | int64(le.Uint32(buf[4:]))
+	ids := buf[headerSize : size-size%4]
+	deps := &depsRecord{mtime: mtime, inputs: make([]int, 0, len(ids)/4)}
+	for i := 0; i < len(ids); i += 4 {
+		id := int32(le.Uint32(ids[i:]))
 		if int(id) < 0 || int(id) >= len(depsLogPaths) {
 			clog.Warningf(ctx, "bad path id=%d (depsLog.paths=%d)", id, len(depsLogPaths))
 			return -1, nil, nil
 		}
 		deps.inputs = append(deps.inputs, int(id))
 	}
-
+	if log.V(3) {
+		clog.Infof(ctx, "deps record out=%d mtime=%d inputs=%v", outID, mtime, deps.inputs)
+	}
 	return outID, deps, nil
 }
 
@@ -217,7 +216,7 @@ func emptyDepsLog(fname string) *DepsLog {
 // If there are read errors in its records, returns a truncated deps log.
 func ReadDepsLog(ctx context.Context, fname string) (*DepsLog, error) {
 	depsLog := emptyDepsLog(fname)
-	fbuf, err := os.ReadFile(fname)
+	fbuf, err := readFileInChunks(ctx, fname, make(chan struct{}, runtimex.NumCPU()))
 	if err != nil {
 		return nil, err
 	}
@@ -406,16 +405,10 @@ func (d *DepsLog) Close() error {
 func (d *DepsLog) update(ctx context.Context, outID int32, deps *depsRecord) bool {
 	existed := int(outID) < len(d.deps)
 	if !existed {
-		if int(outID) < cap(d.deps) {
-			d.deps = d.deps[:outID+1]
-		} else {
-			// manually manage resizing, append would allocate ~1.5x what is needed
-			// this is problematic because we need to handle lots of filenames
-			newCap := ((outID + 100) / 100) * 100
-			newDeps := make([]*depsRecord, outID+1, newCap)
-			copy(newDeps, d.deps)
-			d.deps = newDeps
-		}
+		// append grows the capacity by a factor, so a log of n records
+		// copies O(n) pointers while it loads. Growing by a fixed step
+		// copies O(n²).
+		d.deps = append(d.deps, make([]*depsRecord, int(outID)+1-len(d.deps))...)
 	}
 	if log.V(3) {
 		clog.Infof(ctx, "update deps out=%d deps=%v", outID, deps)

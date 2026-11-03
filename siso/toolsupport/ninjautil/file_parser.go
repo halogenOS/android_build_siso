@@ -108,6 +108,14 @@ func (p *fileParser) parseFile(ctx context.Context, fname string) error {
 // readFile reads a file of fname in parallel.
 func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error) {
 	defer trace.StartRegion(ctx, "ninja.read").End()
+	return readFileInChunks(ctx, fname, p.sema)
+}
+
+// readFileInChunks reads the whole file fname with one reader per chunk,
+// all at once. Each reader takes a slot of sema while it reads. On a
+// network or FUSE file system, one reader waits for each request in turn,
+// so several readers fill the buffer in a fraction of the time.
+func readFileInChunks(ctx context.Context, fname string, sema chan struct{}) ([]byte, error) {
 	f, err := os.Open(fname)
 	if err != nil {
 		return nil, err
@@ -126,10 +134,10 @@ func (p *fileParser) readFile(ctx context.Context, fname string) ([]byte, error)
 		chunkBuf := buf[i:min(i+chunkSize, int64(len(buf)))]
 		pos := i
 		eg.Go(func() error {
-			if err := acquire(ctx, p.sema); err != nil {
+			if err := acquire(ctx, sema); err != nil {
 				return err
 			}
-			defer func() { <-p.sema }()
+			defer func() { <-sema }()
 			f, err := os.Open(fname)
 			if err != nil {
 				return err
