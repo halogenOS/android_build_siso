@@ -18,7 +18,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	log "github.com/golang/glog"
@@ -789,14 +788,18 @@ func (s *scheduler) checkSources(ctx context.Context) error {
 
 // forEachStat calls f for each index below n, as many at a time as
 // osfs.LstatSemaphore allows, so the requests of f to a slow file system
-// overlap.
+// overlap. Each worker calls f for one contiguous range of the indices, in
+// order. Neighbouring indices mostly name files in the same directory, and
+// a FUSE file system looks up the names of one directory one after another,
+// so workers on separate ranges wait less for each other than workers that
+// take the next index in turn.
 func forEachStat(n int, f func(i int)) {
-	var next atomic.Int64
+	workers := min(osfs.LstatSemaphore.Capacity(), n)
 	var wg sync.WaitGroup
-	for range osfs.LstatSemaphore.Capacity() {
+	for w := range workers {
 		wg.Go(func() {
-			for i := next.Add(1) - 1; i < int64(n); i = next.Add(1) - 1 {
-				f(int(i))
+			for i := n * w / workers; i < n*(w+1)/workers; i++ {
+				f(i)
 			}
 		})
 	}
