@@ -42,6 +42,9 @@ type pendingEntries struct {
 	// byName and dirs are read only after newPendingEntries.
 	byName map[string]*entryState
 	dirs   *checkedDirs
+	// unindexed are the entries whose names are not clean paths, which
+	// dirs leaves out.
+	unindexed []*entryState
 	// lookup looks the names in dirs up relative to their open
 	// directory.
 	lookup *dirLookup
@@ -64,9 +67,11 @@ func newPendingEntries(initial *initialEntryStates, hfs *HashFS) *pendingEntries
 		lookup:  newDirLookup(initial.fsm),
 		hfs:     hfs,
 	}
-	for i := range initial.alloc {
-		es := &initial.alloc[i]
+	for es := range initial.entries() {
 		p.byName[es.ent.Name] = es
+		if !isCleanName(es.ent.Name) {
+			p.unindexed = append(p.unindexed, es)
+		}
 	}
 	p.nremaining.Store(int64(len(initial.alloc)))
 	return p
@@ -187,26 +192,20 @@ func (p *pendingEntries) checkInParallel(ctx context.Context, entries []*entrySt
 }
 
 // checkAll checks every entry not checked yet, on the worker pool of
-// updateFromDisk, and then sets the previously generated and the tainted
-// files of hfs.
+// updateFromDisk, and then sets the tainted files of hfs.
 func (p *pendingEntries) checkAll(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
 	p.allChecked.Do(func() {
-		var unchecked []*entryState
-		for i := range p.initial.alloc {
-			if es := &p.initial.alloc[i]; es.stage.Load() == nil {
-				unchecked = append(unchecked, es)
-			}
-		}
+		unchecked := p.unchecked()
 		workers, err := throughput.Run(ctx, "check on first use", len(unchecked), func(ctx context.Context, i int) error {
 			p.checkWithParents(ctx, unchecked[i].ent.Name)
 			return nil
 		})
 		clog.Infof(ctx, "check on first use, all of the remaining %d entries: workers=%d err=%v", len(unchecked), workers, err)
 		p.allCheckedErr = err
-		p.hfs.previouslyGeneratedFiles, p.hfs.taintedFiles = p.initial.generatedAndTainted()
+		p.hfs.taintedFiles = namesWhere(p.initial.entries(), isTainted)
 	})
 	return p.allCheckedErr
 }
@@ -218,16 +217,64 @@ func (p *pendingEntries) checkAll(ctx context.Context) error {
 // in that directory. A name without an entry is left to the lookup that
 // asks for it.
 func (p *pendingEntries) checkNamesOnWorkerPool(ctx context.Context, root string, fnames iter.Seq[string]) error {
-	var unchecked []*entryState
-	for fname := range fnames {
-		if es, ok := p.byName[makeFullpath(root, fname)]; ok && es.stage.Load() == nil {
-			unchecked = append(unchecked, es)
-		}
-	}
+	unchecked := uncheckedOf(p.entriesFor(root, fnames))
 	if len(unchecked) < 2 {
 		// A lookup checks a single entry as fast as a worker does.
 		return nil
 	}
+	return p.checkOnWorkerPool(ctx, unchecked)
+}
+
+// entriesFor returns the entries of the state for fnames, relative to
+// root.
+func (p *pendingEntries) entriesFor(root string, fnames iter.Seq[string]) iter.Seq[*entryState] {
+	return func(yield func(*entryState) bool) {
+		for fname := range fnames {
+			if es, ok := p.byName[makeFullpath(root, fname)]; ok && !yield(es) {
+				return
+			}
+		}
+	}
+}
+
+// checkAtAndBelow checks the entries at and below the directory dir that
+// are not checked yet, and the folders above them, on the worker pool
+// used by updateFromDisk. It returns the entries there. Once it returns
+// without an error, every entry it returns is checked or discarded.
+func (p *pendingEntries) checkAtAndBelow(ctx context.Context, dir string) ([]*entryState, error) {
+	entries := p.entriesAtAndBelow(dir)
+	unchecked := uncheckedOf(slices.Values(entries))
+	err := p.checkOnWorkerPool(ctx, unchecked)
+	clog.Infof(ctx, "check on first use, %d of the %d entries in %s: err=%v", len(unchecked), len(entries), dir, err)
+	return entries, err
+}
+
+// entriesAtAndBelow returns the entries of the state at and below the
+// clean path of name, as InDir finds them.
+func (p *pendingEntries) entriesAtAndBelow(name string) []*entryState {
+	name = filepath.Clean(name)
+	var entries []*entryState
+	if es, ok := p.byName[name]; ok {
+		entries = append(entries, es)
+	}
+	if d, ok := p.dirs.byName[name]; ok {
+		for _, dir := range d.subtree() {
+			entries = append(entries, dir.entries...)
+		}
+	}
+	for _, es := range p.unindexed {
+		if InDir(es.ent.Name, name) {
+			entries = append(entries, es)
+		}
+	}
+	return entries
+}
+
+// checkOnWorkerPool checks the unchecked entries and the folders above
+// them on the worker pool used by updateFromDisk. As in updateFromDisk, a
+// file is checked relative to the directory it lies in, which is opened
+// once for all entries in that directory.
+func (p *pendingEntries) checkOnWorkerPool(ctx context.Context, unchecked []*entryState) error {
 	dirs := p.relativeDirs(unchecked)
 	ran := make([]bool, len(unchecked))
 	_, err := throughput.Run(ctx, "check stored names", len(unchecked), func(ctx context.Context, i int) error {
@@ -346,17 +393,8 @@ func (p *pendingEntries) discard(name string) {
 	if p.remaining() == 0 {
 		return
 	}
-	if es, ok := p.byName[name]; ok {
+	for _, es := range p.entriesAtAndBelow(name) {
 		p.drop(es)
-	}
-	d, ok := p.dirs.byName[name]
-	if !ok {
-		return
-	}
-	for _, dir := range d.subtree() {
-		for _, es := range dir.entries {
-			p.drop(es)
-		}
 	}
 }
 
@@ -374,13 +412,18 @@ func (p *pendingEntries) unchecked() []*entryState {
 	if p.remaining() == 0 {
 		return nil
 	}
-	var entries []*entryState
-	for i := range p.initial.alloc {
-		if es := &p.initial.alloc[i]; es.stage.Load() == nil {
-			entries = append(entries, es)
+	return uncheckedOf(p.initial.entries())
+}
+
+// uncheckedOf returns the entries of entries not checked yet.
+func uncheckedOf(entries iter.Seq[*entryState]) []*entryState {
+	var unchecked []*entryState
+	for es := range entries {
+		if es.stage.Load() == nil {
+			unchecked = append(unchecked, es)
 		}
 	}
-	return entries
+	return unchecked
 }
 
 // appendUnchecked appends to entries, the entries found in memory, the

@@ -620,18 +620,14 @@ func (g *Graph) CleanDead(ctx context.Context) (int, int, error) {
 	started := time.Now()
 	var deads []string
 	dir := filepath.Join(g.globals.path.ExecRoot, g.globals.path.Dir)
-	genFiles := g.globals.hashFS.PreviouslyGeneratedFiles(ctx)
+	genFiles, err := g.globals.hashFS.PreviouslyGeneratedFiles(ctx, dir)
+	if err != nil {
+		return 0, 0, fmt.Errorf("could not list the generated files in %s: %w", dir, err)
+	}
 	for _, genFile := range genFiles {
 		rel, err := filepath.Rel(dir, genFile)
 		if err != nil {
 			return len(deads), len(genFiles), err
-		}
-		if !filepath.IsLocal(rel) {
-			// genFile may not be in out dir via symlink dir,
-			// then we should not remove the file.
-			// b/336667052
-			clog.Warningf(ctx, "skip generated file not in out dir: %s", genFile)
-			continue
 		}
 		rel = filepath.ToSlash(rel)
 		if g.isDead(rel) {
@@ -643,7 +639,6 @@ func (g *Graph) CleanDead(ctx context.Context) (int, int, error) {
 			clog.Infof(ctx, "deadfile %s", rel)
 		}
 	}
-	var err error
 	if len(deads) > 0 {
 		err = g.globals.hashFS.Flush(ctx, dir, deads)
 	}

@@ -92,7 +92,9 @@ type HashFS struct {
 	// loaded if state is loaded.
 	loaded atomic.Bool
 
-	// holds generated files (full path) in previous builds.
+	// contains the full paths of the generated files of previous builds,
+	// found by the check of every entry at load. Unused when the check
+	// runs on first use.
 	previouslyGeneratedFiles []string
 
 	// holds tainted files
@@ -326,15 +328,24 @@ func (hfs *HashFS) IsClean(ctx context.Context, buildTargets []string) bool {
 	return hfs.clean.Load()
 }
 
-// PreviouslyGeneratedFiles returns a list of generated files
-// (i.e. has cmdhash) in the previous builds.
-// It checks every entry of the state not checked yet.
-// It will reset internal data, so next call will return nil
-func (hfs *HashFS) PreviouslyGeneratedFiles(ctx context.Context) []string {
-	hfs.checkAll(ctx)
-	p := hfs.previouslyGeneratedFiles
-	hfs.previouslyGeneratedFiles = nil
-	return p
+// PreviouslyGeneratedFiles returns a new list of generated files
+// (i.e. has cmdhash) in the previous builds, at and below dir.
+// It checks the entries of the state there that are not checked yet.
+func (hfs *HashFS) PreviouslyGeneratedFiles(ctx context.Context, dir string) ([]string, error) {
+	if hfs.pending == nil {
+		var files []string
+		for _, fname := range hfs.previouslyGeneratedFiles {
+			if InDir(fname, dir) {
+				files = append(files, fname)
+			}
+		}
+		return files, nil
+	}
+	entries, err := hfs.pending.checkAtAndBelow(ctx, dir)
+	if err != nil {
+		return nil, fmt.Errorf("could not check the stored files in %s: %w", dir, err)
+	}
+	return namesWhere(slices.Values(entries), isGenerated), nil
 }
 
 // TaintedFiles returns a list of manually modified generated files.

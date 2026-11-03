@@ -344,8 +344,12 @@ func (d *deltaRun) deleteOldOutputs(ctx context.Context) error {
 	for fname := range d.relocation.files {
 		current[absFromExecRoot(d.path.ExecRoot, d.relocation.PathInDeltaDir(fname))] = true
 	}
-	for _, fname := range d.hashFS.PreviouslyGeneratedFiles(ctx) {
-		if !hashfs.InDir(fname, deltaDir) || current[fname] {
+	generated, err := d.hashFS.PreviouslyGeneratedFiles(ctx, deltaDir)
+	if err != nil {
+		return fmt.Errorf("could not list the old outputs in %s: %w", deltaDir, err)
+	}
+	for _, fname := range generated {
+		if current[fname] {
 			continue
 		}
 		clog.Infof(ctx, "delete old output %s", fname)
