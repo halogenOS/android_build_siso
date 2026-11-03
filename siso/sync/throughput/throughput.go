@@ -52,7 +52,7 @@ func Run(ctx context.Context, name string, n int, do func(context.Context, int) 
 		})
 	}
 	var dispatchErr error
-	for i := range n {
+	for _, i := range stridedOrder(n, int(first.workers)) {
 		_, release, err := p.slots.WaitAcquire(ctx, 0)
 		if err != nil {
 			dispatchErr = err
@@ -69,6 +69,25 @@ func Run(ctx context.Context, name string, n int, do func(context.Context, int) 
 		})
 	}
 	return int(search.base), cmp.Or(eg.Wait(), dispatchErr)
+}
+
+// stridedOrder returns the order in which Run calls do: it splits [0, n)
+// into contiguous ranges and takes the next index of each range in turn.
+// Callers list names of one directory next to each other, and a FUSE file
+// system looks up the names of one directory one after another, so calls
+// that run at the same time wait less for each other when they come from
+// different ranges. Each range is still visited in order.
+func stridedOrder(n, ranges int) []int {
+	ranges = max(1, min(ranges, n))
+	order := make([]int, 0, n)
+	for step := 0; len(order) < n; step++ {
+		for r := range ranges {
+			if i := n*r/ranges + step; i < n*(r+1)/ranges {
+				order = append(order, i)
+			}
+		}
+	}
+	return order
 }
 
 type pool struct {
