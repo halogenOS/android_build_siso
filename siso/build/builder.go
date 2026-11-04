@@ -149,6 +149,12 @@ type Options struct {
 	// LastFailureTargets is a list of targets that failed in the previous build.
 	LastFailureTargets []string
 
+	// StepPeaks are the peaks of memory that local steps used when they
+	// last ran in separate cgroups, which the local slots are sized by,
+	// and where the builder saves the peaks it measures. Without it, the
+	// builder starts without peaks and saves none.
+	StepPeaks *StepPeaks
+
 	// Delta is the part that the build takes in delta builds, if set:
 	// a delta build on a base build, or a build that prepares one.
 	Delta DeltaMode
@@ -191,8 +197,8 @@ type Builder struct {
 	scanDepsSema *semaphore.Prioritized
 	scanDeps     *scandeps.ScanDeps
 
-	localSema *semaphore.Prioritized
-	poolSemas map[string]*semaphore.Prioritized
+	localSema *slotSemaphore
+	poolSemas map[string]*slotSemaphore
 	localExec localexec.LocalExec
 
 	// localSlotSizer sizes localSema while a build runs. It is nil
@@ -202,7 +208,7 @@ type Builder struct {
 	// a slot need while a build runs. It is nil before a build starts.
 	inputReadAhead *inputReadAhead
 
-	rewrapSema *semaphore.Prioritized
+	rewrapSema *slotSemaphore
 
 	fastLocalSema     *semaphore.Semaphore
 	startLocalCounter atomic.Int32
@@ -359,9 +365,9 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 			InputsRequiringClangScandeps: graph.InputsRequiringClangScandeps(ctx),
 			ClangMode:                    graph.ClangScandeps(ctx),
 		}),
-		localSema:          semaphore.NewPrioritized("localexec", opts.Limits.Local),
+		localSema:          newSlotSemaphore("localexec", opts.Limits.Local),
 		localExec:          le,
-		rewrapSema:         semaphore.NewPrioritized("rewrap", opts.Limits.REWrap),
+		rewrapSema:         newSlotSemaphore("rewrap", opts.Limits.REWrap),
 		fastLocalSema:      fastLocalSema,
 		remoteSema:         semaphore.NewPrioritized("remoteexec", opts.Limits.Remote),
 		remoteExec:         re,
@@ -404,7 +410,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		lastFailureTargets:    make(map[string]struct{}),
 	}
 	if opts.Limits.LocalSizing != nil {
-		b.localSlotSizer = newLocalSlotSizer(b.localSema, *opts.Limits.LocalSizing)
+		b.localSlotSizer = newLocalSlotSizer(b.localSema, *opts.Limits.LocalSizing, opts.StepPeaks)
 	}
 	for _, t := range opts.LastFailureTargets {
 		b.lastFailureTargets[t] = struct{}{}
@@ -591,7 +597,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		pools = append(pools, k)
 	}
 	sort.Strings(pools)
-	b.poolSemas = make(map[string]*semaphore.Prioritized)
+	b.poolSemas = make(map[string]*slotSemaphore)
 	var sizedPools []sizedPool
 	for _, k := range pools {
 		v := stepLimits[k]
@@ -603,13 +609,13 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 			name = "pool=" + s[len(s)-2]
 		}
 		pool := sizedPool{depth: v}
-		pool.slots = semaphore.NewPrioritized(name, pool.slotsFor(localLimit))
+		pool.slots = newSlotSemaphore(name, pool.slotsFor(localLimit))
 		b.poolSemas[k] = pool.slots
 		sizedPools = append(sizedPools, pool)
 		clog.Infof(ctx, "limit %s -> %s=%d", k, name, pool.slots.Capacity())
 	}
 	if b.localSlotSizer != nil {
-		b.localSlotSizer.start(ctx, sizedPools, b.graph.HasStep)
+		b.localSlotSizer.start(ctx, sizedPools, b.graph)
 		defer b.localSlotSizer.stop(ctx)
 	}
 	readAhead, readAheadErr := startInputReadAhead(ctx, b.path.ExecRoot)

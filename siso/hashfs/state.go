@@ -1118,14 +1118,12 @@ func saveFile(ctx context.Context, data []byte, opts Option) (retErr error) {
 		compressThreads = defaultCompressThreads
 	}
 
-	f, err := os.CreateTemp(filepath.Dir(opts.StateFile), filepath.Base(opts.StateFile)+".*")
+	f, err := osfs.CreateReplacement(opts.StateFile)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if retErr != nil {
-			_ = os.Remove(f.Name())
-		}
+		retErr = errors.Join(retErr, f.Discard())
 	}()
 	clog.Infof(ctx, "save fs_state in temp %s", f.Name())
 	var w io.WriteCloser
@@ -1148,19 +1146,12 @@ func saveFile(ctx context.Context, data []byte, opts Option) (retErr error) {
 		}
 	}
 	if err != nil {
-		f.Close()
 		return err
 	}
 	if _, err := w.Write(data); err != nil {
-		f.Close()
 		return err
 	}
 	err = w.Close()
-	if err != nil {
-		f.Close()
-		return err
-	}
-	err = f.Close()
 	if err != nil {
 		return err
 	}
@@ -1172,7 +1163,7 @@ func saveFile(ctx context.Context, data []byte, opts Option) (retErr error) {
 	if err := os.Rename(opts.StateFile, ofname); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	err = os.Rename(f.Name(), opts.StateFile)
+	err = f.Replace()
 	clog.Infof(ctx, "replace %s: %v", opts.StateFile, err)
 	return err
 }

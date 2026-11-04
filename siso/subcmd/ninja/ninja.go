@@ -207,9 +207,9 @@ func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock fu
 	return buildPath, doneLock, resetCrashOutput, nil
 }
 
-// stepMemoryFile keeps the memory peaks of local steps between builds,
-// relative to -state_dir.
-const stepMemoryFile = ".siso_step_memory"
+// stepPeaksFile is the name of the file, relative to -state_dir, that
+// contains the memory peaks of local steps from one build to the next.
+const stepPeaksFile = ".siso_step_peaks"
 
 func (c *Command) computeLimits(ctx context.Context) build.Limits {
 	// compute default limits based on fstype of work dir (e.g. artfs),
@@ -252,7 +252,7 @@ func (c *Command) computeLimits(ctx context.Context) build.Limits {
 	if limits.SizesLocal() && c.runsLocalSteps() {
 		cgroupRoot, cgroupErr = stepcgroup.Delegate(ctx)
 	}
-	limits.SizeLocal(ctx, c.remoteFiles(limits), cgroupRoot, cgroupErr, filepath.Join(c.stateDir, stepMemoryFile))
+	limits.SizeLocal(ctx, c.remoteFiles(limits), cgroupRoot, cgroupErr)
 	c.checkResourceLimits(ctx, limits)
 	return limits
 }
@@ -545,6 +545,13 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	defer done(&finalErr)
 	limits := c.computeLimits(ctx)
 	bopts := c.initBuildOpts(ctx, projectID, buildPath, config, ds, hashFS, limits, traceExporter, logWriters)
+	stepPeaks := build.NewStepPeaks(filepath.Join(c.stateDir, stepPeaksFile))
+	bopts.StepPeaks = stepPeaks
+	defer func() {
+		if err := stepPeaks.Close(); err != nil {
+			clog.Warningf(ctx, "local slots: could not save the memory peaks of the steps: %v", err)
+		}
+	}()
 	// Close waits for the load, so a run that returns earlier leaves
 	// the load to end with the process.
 	defer localDepsLog.Close()

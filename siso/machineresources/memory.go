@@ -45,7 +45,7 @@ func (r *Reader) ReadFreeMemory() (Bytes, error) {
 		if !limited {
 			continue
 		}
-		used, accounted, err := ReadCgroupUsed(dir)
+		used, accounted, err := readCgroupUsed(dir)
 		if err != nil {
 			return 0, err
 		}
@@ -85,10 +85,10 @@ func readBalloon() (Bytes, error) {
 	return 0, nil
 }
 
-// ReadCgroupUsed returns the memory used in the cgroup v2 cgroup in dir,
+// readCgroupUsed returns the memory used in the cgroup v2 cgroup in dir,
 // page cache on the reclaim lists left out, and whether the cgroup accounts
 // memory.
-func ReadCgroupUsed(dir string) (Bytes, bool, error) {
+func readCgroupUsed(dir string) (Bytes, bool, error) {
 	current, accounted, err := readCgroupValue(filepath.Join(dir, "memory.current"))
 	if err != nil || !accounted {
 		return 0, false, err
@@ -142,8 +142,8 @@ var ErrInterrupted = errors.New("interrupted")
 
 // OpenMemoryEvents opens the memory.events files of the cgroups that
 // contain this process and limit its memory. The kernel changes such a file
-// each time the memory of the cgroup reaches memory.high or memory.max, so
-// Wait returns when that happens. It returns ErrNoMemoryLimit when no
+// each time the memory used in the cgroup reaches memory.high or
+// memory.max, so Wait returns when that happens. It returns ErrNoMemoryLimit when no
 // cgroup limits the memory.
 func (r *Reader) OpenMemoryEvents() (*MemoryEvents, error) {
 	var paths []string

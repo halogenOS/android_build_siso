@@ -55,14 +55,14 @@ type inputReadAhead struct {
 	mu      sync.Mutex
 	stopped bool
 	workers sync.WaitGroup
-	queues  map[*semaphore.Prioritized]*readAheadQueue
+	queues  map[*slotSemaphore]*readAheadQueue
 	// reading contains the files that workers read.
 	reading map[string]bool
 }
 
 // readAheadQueue contains the steps that wait for a slot of one semaphore.
 type readAheadQueue struct {
-	sema *semaphore.Prioritized
+	sema *slotSemaphore
 	// tickets are the steps that wait for a slot or got one and did not
 	// start yet, by the rank of their requests.
 	tickets map[semaphore.Rank]*readAheadTicket
@@ -141,7 +141,7 @@ func startInputReadAhead(ctx context.Context, execRoot string) (*inputReadAhead,
 	return &inputReadAhead{
 		ctx:     ctx,
 		cancel:  cancel,
-		queues:  make(map[*semaphore.Prioritized]*readAheadQueue),
+		queues:  make(map[*slotSemaphore]*readAheadQueue),
 		reading: make(map[string]bool),
 	}, nil
 }
@@ -155,13 +155,13 @@ func (r *inputReadAhead) stop() {
 	r.workers.Wait()
 }
 
-// do runs f under sema with weight for a step with the inputs below
-// execRoot, and reads those input files into the page cache while the step
-// waits for a slot. The request for the slot has tag as its tag. With a nil
-// r, it only runs f under sema.
-func (r *inputReadAhead) do(ctx context.Context, sema *semaphore.Prioritized, tag string, weight int, execRoot string, inputs []string, f func(ctx context.Context) error) error {
+// do runs f under sema with weight for the step of ticket with the inputs
+// below execRoot, and reads those input files into the page cache while the
+// step waits for a slot. The request for the slot is tagged with ticket.
+// With a nil r, it only runs f under sema.
+func (r *inputReadAhead) do(ctx context.Context, sema *slotSemaphore, ticket *slotTicket, weight int, execRoot string, inputs []string, f func(ctx context.Context) error) error {
 	if r == nil {
-		return sema.DoReportingWaiter(ctx, weight, tag, func(semaphore.Waiter) {}, f)
+		return sema.DoReportingWaiter(ctx, weight, ticket, func(semaphore.Waiter) {}, f)
 	}
 	var t *readAheadTicket
 	defer func() {
@@ -169,7 +169,7 @@ func (r *inputReadAhead) do(ctx context.Context, sema *semaphore.Prioritized, ta
 			t.leave()
 		}
 	}()
-	return sema.DoReportingWaiter(ctx, weight, tag, func(waiter semaphore.Waiter) {
+	return sema.DoReportingWaiter(ctx, weight, ticket, func(waiter semaphore.Waiter) {
 		t = r.queue(sema, waiter, execRoot, inputs)
 	}, func(ctx context.Context) error {
 		if t != nil {
@@ -181,7 +181,7 @@ func (r *inputReadAhead) do(ctx context.Context, sema *semaphore.Prioritized, ta
 
 // queue records a step with the inputs below execRoot, which waits for a
 // slot of sema as waiter.
-func (r *inputReadAhead) queue(sema *semaphore.Prioritized, waiter semaphore.Waiter, execRoot string, inputs []string) *readAheadTicket {
+func (r *inputReadAhead) queue(sema *slotSemaphore, waiter semaphore.Waiter, execRoot string, inputs []string) *readAheadTicket {
 	t := &readAheadTicket{
 		readAhead: r,
 		waiter:    waiter,

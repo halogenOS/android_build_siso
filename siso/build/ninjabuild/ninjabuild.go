@@ -518,15 +518,18 @@ func (g *Graph) TargetPath(ctx context.Context, target build.Target) (string, er
 	return g.globals.targetPath(node), nil
 }
 
-// HasStep reports whether a step of the graph writes output, a path as the
-// Ninja files name it.
-func (g *Graph) HasStep(output string) bool {
-	n, ok := g.globals.nstate.LookupNodeByPath(output)
+// StepRule returns the Ninja rule of the step in the graph that writes
+// output, and false when no step in the graph writes it.
+func (g *Graph) StepRule(output build.StepOutput) (string, bool) {
+	n, ok := g.globals.nstate.LookupNodeByPath(string(output))
 	if !ok {
-		return false
+		return "", false
 	}
-	_, ok = n.InEdge()
-	return ok
+	edge, ok := n.InEdge()
+	if !ok {
+		return "", false
+	}
+	return edge.RuleName(), true
 }
 
 func (g *globals) targetPath(node *ninjautil.Node) string {

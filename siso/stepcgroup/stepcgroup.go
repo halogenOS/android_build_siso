@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: The halogenOS Project
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Package stepcgroup runs local steps in cgroup v2 cgroups of their own, so
-// the memory that each step used can be read after it finished.
+// Package stepcgroup runs local steps in separate cgroup v2 cgroups, so the
+// memory that each step uses can be read while it runs and after it
+// finished.
 package stepcgroup
 
 import (
@@ -99,13 +100,6 @@ func (p *Pool) Put(c *Cgroup) {
 	p.free = append(p.free, c)
 }
 
-// Used returns the memory used in all cgroups of the pool, page cache on
-// the reclaim lists left out.
-func (p *Pool) Used() (machineresources.Bytes, error) {
-	used, _, err := machineresources.ReadCgroupUsed(p.dir)
-	return used, err
-}
-
 // Close removes the cgroups of the pool. No step may run in them. A cgroup
 // that a step left a process in is not removed.
 func (p *Pool) Close() error {
@@ -128,6 +122,8 @@ type Cgroup struct {
 	// peak is memory.peak, open for as long as the cgroup exists. A write
 	// resets the peak that reads through the same open file report.
 	peak *os.File
+	// current is memory.current, open for as long as the cgroup exists.
+	current *os.File
 }
 
 func newCgroup(dir string) (*Cgroup, error) {
@@ -142,7 +138,11 @@ func newCgroup(dir string) (*Cgroup, error) {
 	if err != nil {
 		return nil, errors.Join(err, dirFile.Close(), os.Remove(dir))
 	}
-	return &Cgroup{dir: dir, dirFile: dirFile, peak: peak}, nil
+	current, err := os.Open(filepath.Join(dir, "memory.current"))
+	if err != nil {
+		return nil, errors.Join(err, peak.Close(), dirFile.Close(), os.Remove(dir))
+	}
+	return &Cgroup{dir: dir, dirFile: dirFile, peak: peak, current: current}, nil
 }
 
 // Dir returns the open directory of the cgroup, for starting a process in
@@ -154,14 +154,26 @@ func (c *Cgroup) Dir() *os.File {
 // Peak returns the most memory that the cgroup used since it was taken from
 // the pool.
 func (c *Cgroup) Peak() (machineresources.Bytes, error) {
+	return readBytes(c.peak)
+}
+
+// Current returns the memory used in the cgroup now, in the measure of
+// Peak, so page cache included.
+func (c *Cgroup) Current() (machineresources.Bytes, error) {
+	return readBytes(c.current)
+}
+
+// readBytes reads the number of bytes in the open cgroup file f. The kernel
+// writes the value anew for each read from offset 0.
+func readBytes(f *os.File) (machineresources.Bytes, error) {
 	buf := make([]byte, 32)
-	n, err := c.peak.ReadAt(buf, 0)
+	n, err := f.ReadAt(buf, 0)
 	if err != nil && n == 0 {
-		return 0, fmt.Errorf("could not read %s: %w", c.peak.Name(), err)
+		return 0, fmt.Errorf("could not read %s: %w", f.Name(), err)
 	}
 	v, err := strconv.ParseUint(strings.TrimSpace(string(buf[:n])), 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("could not parse %s: %w", c.peak.Name(), err)
+		return 0, fmt.Errorf("could not parse %s: %w", f.Name(), err)
 	}
 	return machineresources.Bytes(v), nil
 }
@@ -175,5 +187,5 @@ func (c *Cgroup) resetPeak() error {
 }
 
 func (c *Cgroup) close() error {
-	return errors.Join(c.peak.Close(), c.dirFile.Close(), os.Remove(c.dir))
+	return errors.Join(c.current.Close(), c.peak.Close(), c.dirFile.Close(), os.Remove(c.dir))
 }

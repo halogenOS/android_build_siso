@@ -1,0 +1,17 @@
+// SPDX-FileCopyrightText: The halogenOS Project
+// SPDX-License-Identifier: BSD-3-Clause
+
+syntax = "proto3";
+
+package siso.build;
+
+option go_package = "go.chromium.org/build/siso/build/proto";
+
+// StepPeak is the most memory that one local step used when it ran in a
+// separate cgroup. The file of the peaks is a log of these records, each
+// after its size as a varint, and the last record of a step wins.
+message StepPeak {
+  // output is the first output the step writes, as the Ninja files name it.
+  string output = 1;
+  uint64 peak_bytes = 2;
+}

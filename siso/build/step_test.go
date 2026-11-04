@@ -80,6 +80,8 @@ func (f fakeStepDef) Outputs(context.Context) []string {
 	return f.outputs
 }
 
+func (f fakeStepDef) FirstOutput() StepOutput { return StepOutput(f.outputs[0]) }
+
 func (fakeStepDef) AuxiliaryLogOutputFiles(context.Context) []string { return nil }
 func (fakeStepDef) AuxiliaryLogOutputDirs(context.Context) []string  { return nil }
 

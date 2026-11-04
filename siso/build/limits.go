@@ -71,9 +71,6 @@ type LocalSizing struct {
 	// cgroupRoot contains the cgroups for steps. It is nil when steps
 	// cannot run in separate cgroups.
 	cgroupRoot *stepcgroup.Root
-	// peaksFile keeps the most memory that each local step used when it
-	// last ran in a cgroup of its own, from one build to the next.
-	peaksFile string
 }
 
 // FilesPerLocalStep is the number of open files that a local step is
@@ -175,11 +172,9 @@ func (l Limits) SizesLocal() bool {
 // a number of local slots was given. remoteFiles is the number of files
 // that remote execution needs open. cgroupRoot contains the cgroups for
 // steps. Where it is nil, cgroupErr is why steps cannot run in separate
-// cgroups, or nil where none were asked for. peaksFile keeps the memory
-// peaks of the steps that ran in cgroups from one build to the next. Where
-// the kernel does not report what the sizing reads, Local is used for the
-// whole build.
-func (l *Limits) SizeLocal(ctx context.Context, remoteFiles uint64, cgroupRoot *stepcgroup.Root, cgroupErr error, peaksFile string) {
+// cgroups, or nil where none were asked for. Where the kernel does not
+// report what the sizing reads, Local is used for the whole build.
+func (l *Limits) SizeLocal(ctx context.Context, remoteFiles uint64, cgroupRoot *stepcgroup.Root, cgroupErr error) {
 	if l.localFixed {
 		return
 	}
@@ -199,7 +194,7 @@ func (l *Limits) SizeLocal(ctx context.Context, remoteFiles uint64, cgroupRoot *
 		most, err = l.findMostLocalSlots(reader, remoteFiles)
 		if err == nil {
 			l.Local = min(int(math.Ceil(reader.CPUs())), most)
-			l.LocalSizing = &LocalSizing{reader: reader, most: most, cgroupRoot: cgroupRoot, peaksFile: peaksFile}
+			l.LocalSizing = &LocalSizing{reader: reader, most: most, cgroupRoot: cgroupRoot}
 			clog.Infof(ctx, "local slots start at %d and are sized up to %d", l.Local, most)
 			if cgroupErr != nil {
 				warnLocal(ctx, fmt.Sprintf("local jobs are at most %d, as steps cannot run in separate cgroups: %v", l.Local, cgroupErr))

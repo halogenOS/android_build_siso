@@ -25,6 +25,10 @@ import (
 	"go.chromium.org/build/siso/reapi/digest"
 )
 
+// StepOutput is the first output that a step writes, as the Ninja files
+// name it. It names the step from one build to the next.
+type StepOutput string
+
 // StepDef is a build step definition.
 // unless specified, path is execroot relative.
 type StepDef interface {
@@ -110,6 +114,10 @@ type StepDef interface {
 
 	// Outputs returns outputs of the step.
 	Outputs(context.Context) []string
+
+	// FirstOutput returns the first output of the step, as the Ninja
+	// files name it.
+	FirstOutput() StepOutput
 
 	// LocalOutputs returns outputs of the step that should be written to the local disk.
 	LocalOutputs(context.Context) []string

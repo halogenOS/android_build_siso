@@ -94,10 +94,9 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		stateMessage = "local exec [fallback]"
 	}
 
-	slotStep := localStep{output: step.metrics.Output, rule: step.def.ActionName()}
 	var ticket *slotTicket
 	if b.localSlotSizer != nil {
-		ticket = b.localSlotSizer.newTicket(sema, slotStep)
+		ticket = b.localSlotSizer.newTicket(slotStep{output: step.def.FirstOutput(), rule: ninjaRule(step.def.ActionName())})
 		defer ticket.leave()
 		if err := ticket.awaitEstimate(ctx); err != nil {
 			return err
@@ -106,7 +105,7 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	queueTime := time.Now()
 	var dur time.Duration
 	step.setPhase(phase.wait())
-	err = b.inputReadAhead.do(ctx, sema, slotStep.output, step.weight, step.cmd.ExecRoot, step.cmd.AllInputs(), func(ctx context.Context) error {
+	err = b.inputReadAhead.do(ctx, sema, ticket, step.weight, step.cmd.ExecRoot, step.cmd.AllInputs(), func(ctx context.Context) error {
 		if ticket != nil {
 			if cgroup := ticket.start(ctx); cgroup != nil {
 				step.cmd.Cgroup = cgroup.Dir()
@@ -142,7 +141,7 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		step.metrics.RunTime = IntervalMetric(time.Since(started))
 		step.metrics.done(ctx, step, b.start)
 		if ticket != nil {
-			ticket.finish(ctx)
+			ticket.finish(ctx, err)
 		}
 		return err
 	})

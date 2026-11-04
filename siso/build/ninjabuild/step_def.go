@@ -1214,6 +1214,12 @@ func (s *StepDef) Outputs(ctx context.Context) []string {
 	return uniqueFiles(targets)
 }
 
+// FirstOutput returns the first output of the step, as the Ninja files
+// name it.
+func (s *StepDef) FirstOutput() build.StepOutput {
+	return build.StepOutput(s.edge.Outputs()[0].Path())
+}
+
 // LocalOutputs returns outputs of the step that should be written to local disk.
 func (s *StepDef) LocalOutputs(ctx context.Context) []string {
 	if s.rule.OutputLocal {
