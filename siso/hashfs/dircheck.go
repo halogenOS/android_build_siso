@@ -95,7 +95,7 @@ func groupByDir(alloc []entryState) *checkedDirs {
 	g := &checkedDirs{byName: make(map[string]*checkedDir)}
 	for i := range alloc {
 		es := &alloc[i]
-		d := g.add(filepath.Dir(es.ent.Name))
+		d := g.add(parentName(es.ent.Name))
 		d.entries = append(d.entries, es)
 	}
 	for i := range alloc {
@@ -113,7 +113,7 @@ func (g *checkedDirs) add(name string) *checkedDir {
 	d := &checkedDir{name: name}
 	g.byName[name] = d
 	g.list = append(g.list, d)
-	if parent := filepath.Dir(name); parent != name {
+	if parent := parentName(name); parent != name {
 		d.parent = g.add(parent)
 		d.parent.subdirs = append(d.parent.subdirs, d)
 	}
@@ -132,7 +132,7 @@ func (g *checkedDirs) plainDirs(alloc []entryState) []*checkedDir {
 		if es.ftype == "" {
 			continue
 		}
-		for d := g.byName[filepath.Dir(es.ent.Name)]; d != nil && !aboveStored[d]; d = d.parent {
+		for d := g.byName[parentName(es.ent.Name)]; d != nil && !aboveStored[d]; d = d.parent {
 			aboveStored[d] = true
 		}
 	}
@@ -165,7 +165,7 @@ func (g *checkedDirs) nameChecks(alloc []entryState) []nameCheck {
 		es := &alloc[i]
 		checks = append(checks, nameCheck{
 			es:      es,
-			dir:     g.byName[filepath.Dir(es.ent.Name)],
+			dir:     g.byName[parentName(es.ent.Name)],
 			records: g.byName[es.ent.Name],
 		})
 	}

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io/fs"
 	"iter"
-	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -108,13 +107,13 @@ func (p *pendingEntries) ensure(ctx context.Context, name string) {
 func (p *pendingEntries) checkWithParents(ctx context.Context, name string) {
 	// The parents below the deepest directory known to dirs, bottom up.
 	var unknown []string
-	for dir := filepath.Dir(name); ; {
+	for dir := parentName(name); ; {
 		if d, ok := p.dirs.byName[dir]; ok {
 			p.checkAbove(ctx, d)
 			break
 		}
 		unknown = append(unknown, dir)
-		parent := filepath.Dir(dir)
+		parent := parentName(dir)
 		if parent == dir {
 			break
 		}
@@ -317,7 +316,7 @@ func (p *pendingEntries) relativeDir(es *entryState) (*checkedDir, bool) {
 	if p.dirs.byName[name] != nil {
 		return nil, false
 	}
-	dir, ok := p.dirs.byName[filepath.Dir(name)]
+	dir, ok := p.dirs.byName[parentName(name)]
 	return dir, ok
 }
 

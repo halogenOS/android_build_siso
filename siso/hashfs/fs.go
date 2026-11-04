@@ -422,6 +422,12 @@ func cleanName(name string) string {
 	return filepath.ToSlash(filepath.Clean(name))
 }
 
+// parentName returns the name of the directory that contains the file
+// named name, in the form of cleanName.
+func parentName(name string) string {
+	return cleanName(filepath.Dir(name))
+}
+
 // makeFullpath returns the clean full path of fname, relative to root
 // unless fname is absolute.
 func makeFullpath(root, fname string) string {
