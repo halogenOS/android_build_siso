@@ -313,7 +313,7 @@ var (
 	// staleInputsUnchecked: the inputs could not be checked.
 	staleInputsUnchecked = staleReason{"inputs unchecked"}
 	// staleCommandNotRecorded: the base build recorded no command for
-	// the outputs.
+	// the file, an output.
 	staleCommandNotRecorded = staleReason{"command not recorded"}
 	// staleCommandChanged: the command differs from the one recorded by
 	// the last run of the base build, which failed.
@@ -351,7 +351,7 @@ func (s staleStep) describe() string {
 	case staleInputsUnchecked:
 		return fmt.Sprintf("%s: the inputs could not be checked: %v", s.output, s.err)
 	case staleCommandNotRecorded:
-		return fmt.Sprintf("%s: the base build recorded no command for the outputs", s.output)
+		return fmt.Sprintf("%s: the base build recorded no command for the output %s", s.output, s.file)
 	case staleCommandChanged:
 		return fmt.Sprintf("%s: the command differs from the one recorded by the base build", s.output)
 	case staleCommandUnlistedValue:

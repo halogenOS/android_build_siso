@@ -410,19 +410,20 @@ func needPathClean(names ...string) bool {
 	return false
 }
 
+// makeFullpath returns the clean full path of fname, relative to root
+// unless fname is absolute. HashFS names every file by it, as Ninja keeps
+// a double slash in absolute paths and the state names files by their
+// clean path.
 func makeFullpath(root, fname string) string {
 	if filepath.IsAbs(fname) {
-		return filepath.ToSlash(fname)
+		return filepath.ToSlash(filepath.Clean(fname))
 	}
 	return filepath.ToSlash(filepath.Join(root, fname))
 }
 
 func (hfs *HashFS) dirLookup(ctx context.Context, root, fname string) (*entry, string, *directory, bool) {
-	if filepath.IsAbs(fname) {
-		return hfs.directory.lookup(ctx, filepath.ToSlash(fname))
-	}
-	if needPathClean(root, fname) {
-		return hfs.directory.lookup(ctx, filepath.ToSlash(filepath.Join(root, fname)))
+	if filepath.IsAbs(fname) || needPathClean(root, fname) {
+		return hfs.directory.lookup(ctx, makeFullpath(root, fname))
 	}
 	e, _, _, ok := hfs.directory.lookup(ctx, root)
 	if !ok {

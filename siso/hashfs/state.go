@@ -1375,6 +1375,9 @@ func loadJournal(ctx context.Context, fname string, state *pb.State) bool {
 			broken = true
 			break
 		}
+		// A journal of an older siso names absolute paths as Ninja
+		// wrote them, with a double slash.
+		ent.Name = filepath.ToSlash(filepath.Clean(ent.Name))
 		m[ent.Name] = ent
 		if log.V(1) {
 			clog.Infof(ctx, "from journal %s", ent.Name)
