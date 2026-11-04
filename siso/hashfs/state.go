@@ -6,6 +6,7 @@ package hashfs
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/base64"
@@ -219,7 +220,49 @@ func Load(ctx context.Context, opts Option) (*pb.State, error) {
 	durUnmarshal := time.Since(start)
 	clog.Infof(ctx, "Load fs state from %s: read/uncompress %s + unmarshal %s = total %s", opts.StateFile, durUncompress, durUnmarshal, durUncompress+durUnmarshal)
 
+	cleanStateNames(state)
 	return state, nil
+}
+
+// cleanStateNames sets the names of the entries, the missing outputs and
+// the missing digests of state to the names HashFS uses. A state saved by
+// an older siso after a journal reconcile contains absolute paths as Ninja
+// wrote them, with a double slash, next to their clean paths. When names
+// change, the entries are sorted by name, and of the entries that end up
+// with one name, the one updated last stays.
+func cleanStateNames(state *pb.State) {
+	renamed := false
+	for _, ent := range state.Entries {
+		name := entryName(ent)
+		renamed = renamed || name != ent.Name
+		ent.Name = name
+	}
+	for i, name := range state.MissingOutputs {
+		state.MissingOutputs[i] = cleanName(name)
+	}
+	for i, name := range state.MissingDigests {
+		state.MissingDigests[i] = cleanName(name)
+	}
+	if !renamed {
+		// The names of a state saved by State are unique.
+		return
+	}
+	slices.SortStableFunc(state.Entries, func(a, b *pb.Entry) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(b.UpdatedTime, a.UpdatedTime))
+	})
+	state.Entries = slices.CompactFunc(state.Entries, func(a, b *pb.Entry) bool {
+		return a.Name == b.Name
+	})
+}
+
+// entryName returns the name HashFS uses for the file of ent, an entry of
+// a loaded state. On Windows, a leading `\` of the name is dropped.
+func entryName(ent *pb.Entry) string {
+	name := ent.Name
+	if runtime.GOOS == "windows" {
+		name = strings.TrimPrefix(name, `\`)
+	}
+	return cleanName(name)
 }
 
 // BaseState describes the base build for HashFS to continue from: the
@@ -246,14 +289,14 @@ func newBaseState(state *pb.State) *BaseState {
 // Records reports whether the state of the base build records the file
 // at the full path name.
 func (b *BaseState) Records(name string) bool {
-	_, found := slices.BinarySearch(b.files, name)
+	_, found := slices.BinarySearch(b.files, cleanName(name))
 	return found
 }
 
 // FilesIn returns the full paths of the files in the state of the base
 // build that lie below dir, a full path.
 func (b *BaseState) FilesIn(dir string) []string {
-	prefix := dir + "/"
+	prefix := cleanName(dir) + "/"
 	start, _ := slices.BinarySearch(b.files, prefix)
 	end := start
 	for end < len(b.files) && strings.HasPrefix(b.files[end], prefix) {
@@ -265,7 +308,7 @@ func (b *BaseState) FilesIn(dir string) []string {
 // RecordsFilesIn reports whether the state of the base build records a
 // file below dir, a full path.
 func (b *BaseState) RecordsFilesIn(dir string) bool {
-	prefix := dir + "/"
+	prefix := cleanName(dir) + "/"
 	i, _ := slices.BinarySearch(b.files, prefix)
 	return i < len(b.files) && strings.HasPrefix(b.files[i], prefix)
 }
@@ -449,10 +492,7 @@ func (ies *initialEntryStates) prepare(ctx context.Context, state *pb.State) {
 
 	for i, ent := range state.Entries {
 		s := &ies.alloc[i]
-		if runtime.GOOS == "windows" {
-			ent.Name = strings.TrimPrefix(ent.Name, `\`)
-		}
-		ent.Name = filepath.ToSlash(ent.Name)
+		ent.Name = entryName(ent)
 		s.ent = ent
 		if ies.ignore(ctx, ent.Name) {
 			clog.Infof(ctx, "ignore %q", ent.Name)
@@ -1212,7 +1252,7 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 		}
 		// TODO(b/254182269): need mutex here?
 		dir.dir.m.Range(func(k, _ any) bool {
-			name := filepath.ToSlash(filepath.Join(dir.name, k.(string)))
+			name := makeFullpath(dir.name, k.(string))
 			names = append(names, name)
 			return true
 		})
@@ -1375,9 +1415,9 @@ func loadJournal(ctx context.Context, fname string, state *pb.State) bool {
 			broken = true
 			break
 		}
-		// A journal of an older siso names absolute paths as Ninja
-		// wrote them, with a double slash.
-		ent.Name = filepath.ToSlash(filepath.Clean(ent.Name))
+		// A journal written by an older siso contains absolute paths as
+		// Ninja wrote them, with a double slash.
+		ent.Name = cleanName(ent.Name)
 		m[ent.Name] = ent
 		if log.V(1) {
 			clog.Infof(ctx, "from journal %s", ent.Name)

@@ -74,15 +74,28 @@ func (r *Relocation) addStepFiles(ctx context.Context, def StepDef) error {
 
 // addFile moves fname to the delta dir as a file of the delta.
 func (r *Relocation) addFile(fname string) error {
-	err := checkMovablePath(fname, r.baseDir, r.deltaDir)
+	name := relocationName(fname)
+	err := checkMovablePath(name, r.baseDir, r.deltaDir)
 	if err != nil {
 		return err
 	}
-	r.files[fname] = true
-	for dir := filepath.Dir(fname); dir != r.baseDir && !r.dirs[dir]; dir = filepath.Dir(dir) {
+	r.files[name] = true
+	for dir := filepath.Dir(name); dir != r.baseDir && !r.dirs[dir]; dir = filepath.Dir(dir) {
 		r.dirs[dir] = true
 	}
 	return nil
+}
+
+// relocationName returns the name of fname in files and dirs: its clean
+// path, as relocateText spells the paths that it finds. Ninja writes an
+// absolute output path with a double slash.
+func relocationName(fname string) string {
+	return filepath.ToSlash(filepath.Clean(fname))
+}
+
+// isFile reports whether fname is a file of the delta.
+func (r *Relocation) isFile(fname string) bool {
+	return r.files[relocationName(fname)]
 }
 
 // belowBaseDir reports whether fname lies below the base dir.
@@ -109,7 +122,7 @@ func belowDir(fname, dir string) bool {
 // PathInDeltaDir returns the path of fname in the delta dir if fname is a
 // file of the delta, and fname otherwise.
 func (r *Relocation) PathInDeltaDir(fname string) string {
-	if !r.files[fname] {
+	if !r.isFile(fname) {
 		return fname
 	}
 	return r.inDeltaDir(fname)
@@ -124,7 +137,8 @@ func (r *Relocation) inDeltaDir(fname string) string {
 // belongsToDelta reports whether fname is a file of the delta or a
 // directory that contains one.
 func (r *Relocation) belongsToDelta(fname string) bool {
-	return r.files[fname] || r.dirs[fname]
+	name := relocationName(fname)
+	return r.files[name] || r.dirs[name]
 }
 
 // movesPath reports whether the relocation moves fname, a path below the
@@ -160,7 +174,7 @@ func relocateText(r *Relocation, spellings dirSpellings, s string, moves func(st
 	}
 	var paths []locatedPath
 	for named := range spellings.pathsIn(s) {
-		fname := filepath.ToSlash(filepath.Join(r.baseDir, named.rel))
+		fname := relocationName(filepath.Join(r.baseDir, named.rel))
 		if !r.belowBaseDir(fname) {
 			continue
 		}

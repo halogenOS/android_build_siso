@@ -256,11 +256,11 @@ func (d *deltaRun) wholeDirsIn(files []string) []string {
 // a file of the delta, or it lies in the parent directory of a file of the
 // delta that wholeDirOutputs lists.
 func (d *deltaRun) writtenByDelta(fname string) bool {
-	if writer, ok := d.membership.writers[fname]; ok && d.steps[writer].inDelta || d.relocation.files[fname] {
+	if writer, ok := d.membership.writers[fname]; ok && d.steps[writer].inDelta || d.relocation.isFile(fname) {
 		return true
 	}
 	for out := range d.wholeDirOutputs {
-		if d.relocation.files[out] && hashfs.InDir(fname, filepath.Dir(out)) {
+		if d.relocation.isFile(out) && hashfs.InDir(fname, filepath.Dir(out)) {
 			return true
 		}
 	}
@@ -312,8 +312,8 @@ var (
 	staleInputNewer = staleReason{"input newer"}
 	// staleInputsUnchecked: the inputs could not be checked.
 	staleInputsUnchecked = staleReason{"inputs unchecked"}
-	// staleCommandNotRecorded: the base build recorded no command for
-	// the file, an output.
+	// staleCommandNotRecorded: the base build did not record a command for
+	// an output file.
 	staleCommandNotRecorded = staleReason{"command not recorded"}
 	// staleCommandChanged: the command differs from the one recorded by
 	// the last run of the base build, which failed.
@@ -334,8 +334,8 @@ type staleStep struct {
 	// directory.
 	output string
 	reason staleReason
-	// file is the missing output or the newer input, relative to the
-	// working directory.
+	// file is the output or the input that the reason is about, relative
+	// to the working directory.
 	file string
 	// err is why the inputs could not be checked.
 	err error
@@ -351,7 +351,7 @@ func (s staleStep) describe() string {
 	case staleInputsUnchecked:
 		return fmt.Sprintf("%s: the inputs could not be checked: %v", s.output, s.err)
 	case staleCommandNotRecorded:
-		return fmt.Sprintf("%s: the base build recorded no command for the output %s", s.output, s.file)
+		return fmt.Sprintf("%s: the base build did not record a command for the output %s", s.output, s.file)
 	case staleCommandChanged:
 		return fmt.Sprintf("%s: the command differs from the one recorded by the base build", s.output)
 	case staleCommandUnlistedValue:

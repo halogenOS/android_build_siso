@@ -42,9 +42,6 @@ type pendingEntries struct {
 	// byName and dirs are read only after newPendingEntries.
 	byName map[string]*entryState
 	dirs   *checkedDirs
-	// unindexed are the entries whose names are not clean paths, which
-	// dirs leaves out.
-	unindexed []*entryState
 	// lookup looks the names in dirs up relative to their open
 	// directory.
 	lookup *dirLookup
@@ -69,9 +66,6 @@ func newPendingEntries(initial *initialEntryStates, hfs *HashFS) *pendingEntries
 	}
 	for es := range initial.entries() {
 		p.byName[es.ent.Name] = es
-		if !isCleanName(es.ent.Name) {
-			p.unindexed = append(p.unindexed, es)
-		}
 	}
 	p.nremaining.Store(int64(len(initial.alloc)))
 	return p
@@ -250,9 +244,9 @@ func (p *pendingEntries) checkAtAndBelow(ctx context.Context, dir string) ([]*en
 }
 
 // entriesAtAndBelow returns the entries of the state at and below the
-// clean path of name, as InDir finds them.
+// clean path of name.
 func (p *pendingEntries) entriesAtAndBelow(name string) []*entryState {
-	name = filepath.Clean(name)
+	name = cleanName(name)
 	var entries []*entryState
 	if es, ok := p.byName[name]; ok {
 		entries = append(entries, es)
@@ -260,11 +254,6 @@ func (p *pendingEntries) entriesAtAndBelow(name string) []*entryState {
 	if d, ok := p.dirs.byName[name]; ok {
 		for _, dir := range d.subtree() {
 			entries = append(entries, dir.entries...)
-		}
-	}
-	for _, es := range p.unindexed {
-		if InDir(es.ent.Name, name) {
-			entries = append(entries, es)
 		}
 	}
 	return entries
@@ -302,11 +291,11 @@ func (p *pendingEntries) checkOnWorkerPool(ctx context.Context, unchecked []*ent
 }
 
 // relativeDirs returns the directories for entries whose files a check
-// can look up relative to the open directory: plain files with a clean
-// name in a directory of the state. The result is parallel to entries,
-// nil for an entry that goes through ensure, as a recorded directory
-// does, which ensure also handles when it is missing on the disk. Each
-// directory returned counts one lookup per entry in it.
+// can look up relative to the open directory: plain files in a directory
+// of the state. The result is parallel to entries, nil for an entry that
+// goes through ensure, as a recorded directory does, which ensure also
+// handles when it is missing on the disk. Each directory returned counts
+// one lookup per entry in it.
 func (p *pendingEntries) relativeDirs(entries []*entryState) []*checkedDir {
 	dirs := make([]*checkedDir, len(entries))
 	if p.lookup.di == nil {
@@ -322,11 +311,10 @@ func (p *pendingEntries) relativeDirs(entries []*entryState) []*checkedDir {
 }
 
 // relativeDir returns the directory of the state that es is checked
-// relative to, unless es is a recorded directory or has a name that is
-// not clean.
+// relative to, unless es is a recorded directory.
 func (p *pendingEntries) relativeDir(es *entryState) (*checkedDir, bool) {
 	name := es.ent.Name
-	if !isCleanName(name) || p.dirs.byName[name] != nil {
+	if p.dirs.byName[name] != nil {
 		return nil, false
 	}
 	dir, ok := p.dirs.byName[filepath.Dir(name)]

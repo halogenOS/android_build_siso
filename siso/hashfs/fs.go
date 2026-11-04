@@ -251,8 +251,13 @@ func (hfs *HashFS) Notify(f NotifyFunc) {
 // SetExecutables sets a map of full paths for files to be
 // considered as executable, even if it is not executable on local disk.
 func (hfs *HashFS) SetExecutables(ctx context.Context, m map[string]bool) {
-	hfs.executables = m
-	for fname := range m {
+	executables := make(map[string]bool, len(m))
+	for fname, executable := range m {
+		name := cleanName(fname)
+		executables[name] = executables[name] || executable
+	}
+	hfs.executables = executables
+	for fname := range executables {
 		e, _, _, ok := hfs.directory.lookup(ctx, fname)
 		if ok {
 			clog.Infof(ctx, "set executable bit on %q", fname)
@@ -410,15 +415,20 @@ func needPathClean(names ...string) bool {
 	return false
 }
 
+// cleanName returns the clean path of name, with forward slashes. HashFS
+// uses it as the name of every file, because Ninja writes absolute paths
+// with a double slash and the state stores files under their clean path.
+func cleanName(name string) string {
+	return filepath.ToSlash(filepath.Clean(name))
+}
+
 // makeFullpath returns the clean full path of fname, relative to root
-// unless fname is absolute. HashFS names every file by it, as Ninja keeps
-// a double slash in absolute paths and the state names files by their
-// clean path.
+// unless fname is absolute.
 func makeFullpath(root, fname string) string {
-	if filepath.IsAbs(fname) {
-		return filepath.ToSlash(filepath.Clean(fname))
+	if !filepath.IsAbs(fname) {
+		fname = filepath.Join(root, fname)
 	}
-	return filepath.ToSlash(filepath.Join(root, fname))
+	return cleanName(fname)
 }
 
 func (hfs *HashFS) dirLookup(ctx context.Context, root, fname string) (*entry, string, *directory, bool) {

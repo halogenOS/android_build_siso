@@ -95,10 +95,8 @@ func groupByDir(alloc []entryState) *checkedDirs {
 	g := &checkedDirs{byName: make(map[string]*checkedDir)}
 	for i := range alloc {
 		es := &alloc[i]
-		if isCleanName(es.ent.Name) {
-			d := g.add(filepath.Dir(es.ent.Name))
-			d.entries = append(d.entries, es)
-		}
+		d := g.add(filepath.Dir(es.ent.Name))
+		d.entries = append(d.entries, es)
 	}
 	for i := range alloc {
 		if d, ok := g.byName[alloc[i].ent.Name]; ok {
@@ -106,12 +104,6 @@ func groupByDir(alloc []entryState) *checkedDirs {
 		}
 	}
 	return g
-}
-
-// isCleanName reports whether name is a clean path. Only a check by the
-// full path finds other names as os.Lstat does.
-func isCleanName(name string) bool {
-	return filepath.Clean(name) == name
 }
 
 func (g *checkedDirs) add(name string) *checkedDir {
@@ -171,11 +163,11 @@ func (g *checkedDirs) nameChecks(alloc []entryState) []nameCheck {
 	checks := make([]nameCheck, 0, len(alloc))
 	for i := range alloc {
 		es := &alloc[i]
-		check := nameCheck{es: es, records: g.byName[es.ent.Name]}
-		if isCleanName(es.ent.Name) {
-			check.dir = g.byName[filepath.Dir(es.ent.Name)]
-		}
-		checks = append(checks, check)
+		checks = append(checks, nameCheck{
+			es:      es,
+			dir:     g.byName[filepath.Dir(es.ent.Name)],
+			records: g.byName[es.ent.Name],
+		})
 	}
 	for _, d := range g.list {
 		if len(d.entries) == 0 && d.recorded == nil {

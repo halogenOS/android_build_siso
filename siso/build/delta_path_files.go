@@ -73,7 +73,7 @@ func (d *deltaRun) addPathFiles(ctx context.Context, graph Graph) error {
 // step in the delta writes fname, because the delta build relocates the
 // content of a path file before any step runs.
 func (d *deltaRun) addPathFile(fname string) error {
-	if d.relocation.files[fname] {
+	if d.relocation.isFile(fname) {
 		return errors.New("a step in the delta writes it, but the paths in a path file are relocated before any step runs")
 	}
 	return d.relocation.addFile(fname)
