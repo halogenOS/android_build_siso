@@ -4,6 +4,8 @@
 package build
 
 import (
+	"maps"
+
 	"go.chromium.org/build/siso/machineresources"
 )
 
@@ -23,24 +25,28 @@ type stepMemory struct {
 	// committed is the sum of the estimates of the running steps, as
 	// they were when each of them started.
 	committed machineresources.Bytes
-	// running is the number of running steps.
-	running int
+	// running is the number of running steps, by the Ninja rule they run.
+	running map[string]int
 }
 
-// stepQueue is the queue of the steps that wait for a slot of one
-// semaphore.
-type stepQueue struct {
-	held  int // slots held, by running steps and steps about to start
-	slots int // the most slots that may be held
-	// next are the estimates of the waiting steps that get a slot next,
-	// in the order in which they get it.
-	next []machineresources.Bytes
+// memoryUse is the memory read at one moment.
+type memoryUse struct {
+	free machineresources.Bytes
+	// used is the memory that the running steps use.
+	used machineresources.Bytes
+}
+
+// memoryBudget is the free memory left for the steps that get a slot next.
+type memoryBudget struct {
+	memory *stepMemory
+	left   machineresources.Bytes
 }
 
 func newStepMemory() stepMemory {
 	return stepMemory{
 		byRule:     make(map[string]machineresources.Bytes),
 		firstSteps: make(map[string]chan struct{}),
+		running:    make(map[string]int),
 	}
 }
 
@@ -75,12 +81,12 @@ func (m *stepMemory) firstStepDone(rule string) {
 	}
 }
 
-// started records that a step of rule got a slot, and returns the
+// started records that a step running rule got a slot, and returns the
 // estimate committed for it.
 func (m *stepMemory) started(rule string) machineresources.Bytes {
 	e := m.estimate(rule)
 	m.committed += e
-	m.running++
+	m.running[rule]++
 	return e
 }
 
@@ -88,73 +94,50 @@ func (m *stepMemory) started(rule string) machineresources.Bytes {
 // committed when it started.
 func (m *stepMemory) finished(rule string, committed, peak machineresources.Bytes) {
 	m.committed -= committed
-	m.running--
+	if m.running[rule]--; m.running[rule] == 0 {
+		delete(m.running, rule)
+	}
 	if peak > m.byRule[rule] {
 		m.byRule[rule] = peak
 		m.largest = max(m.largest, peak)
 	}
 }
 
-// stepsFitting returns, for each of queues, the most steps that fit in free
-// memory, the steps holding its slots included, and false while no step has
-// finished, so no estimate exists. used is the memory that the running steps
-// use now. Each running step may still grow to its estimate, so the growth
-// left to them is held back from free. The steps that got a slot and did not
-// start yet are held back at the largest estimate, as their rules are not
-// known here.
-//
-// The waiting steps take turns first, in the order of their queues, and
-// then the steps still to come, at the largest estimate. A queue stops at a
-// waiting step that does not fit, as the steps behind it get a slot only
-// after it. As no estimate is above the largest, no step to come fits in
-// such a queue either.
-func (m *stepMemory) stepsFitting(free, used machineresources.Bytes, queues []stepQueue) ([]int, bool) {
+// budget returns the free memory left for the steps that get a slot next,
+// and false until a step has finished, because only a finished step sets an
+// estimate. held are the Ninja rules run by the steps that got a slot, one
+// for each slot. Each running step may still grow to the estimate for the
+// rule it runs, so the growth still to come is subtracted from the free
+// memory. Each step that got a slot and did not start yet is subtracted at
+// the estimate for the rule it runs.
+func (m *stepMemory) budget(now memoryUse, held []string) (memoryBudget, bool) {
 	if m.largest == 0 {
-		return nil, false
+		return memoryBudget{}, false
 	}
-	fitting := make([]int, 0, len(queues))
-	granted := 0
-	for _, q := range queues {
-		fitting = append(fitting, q.held)
-		granted += q.held
-	}
-	reserved := m.committed - min(m.committed, used) + machineresources.Bytes(max(0, granted-m.running))*m.largest
-	left := free - min(free, reserved)
-	left = takeTurns(left, queues, fitting, func(q stepQueue, fitting int) (machineresources.Bytes, bool) {
-		if waiting := fitting - q.held; waiting < len(q.next) {
-			return q.next[waiting], true
+	reserved := m.committed - min(m.committed, now.used)
+	started := maps.Clone(m.running)
+	for _, rule := range held {
+		if started[rule] > 0 {
+			started[rule]--
+			continue
 		}
-		return 0, false
-	})
-	takeTurns(left, queues, fitting, func(stepQueue, int) (machineresources.Bytes, bool) {
-		return m.largest, true
-	})
-	return fitting, true
+		reserved += m.estimate(rule)
+	}
+	return memoryBudget{memory: m, left: now.free - min(now.free, reserved)}, true
 }
 
-// takeTurns lets each of queues in turn add one step to its count in
-// fitting, at the estimate that next returns for its count, while the step
-// fits in left and the queue has a free slot. A queue for which next
-// returns false adds no more steps. It returns the memory left. So that
-// each queue grows while memory is free, no queue adds a second step before
-// every queue had its turn.
-func takeTurns(left machineresources.Bytes, queues []stepQueue, fitting []int, next func(q stepQueue, fitting int) (machineresources.Bytes, bool)) machineresources.Bytes {
-	// The memory left only shrinks, so a step that did not fit in one turn
-	// does not fit in a later one.
-	for added := true; added; {
-		added = false
-		for i, q := range queues {
-			if fitting[i] >= q.slots {
-				continue
-			}
-			estimate, ok := next(q, fitting[i])
-			if !ok || estimate > left {
-				continue
-			}
-			left -= estimate
-			fitting[i]++
-			added = true
-		}
+// admit reports whether the step that gets a slot next fits in the memory
+// left, and subtracts the estimate for the step when it fits. A waiting
+// step counts at the estimate for rule. A step still to come, for which
+// waits is false, counts at the largest estimate, as it may run any rule.
+func (b *memoryBudget) admit(rule string, waits bool) bool {
+	e := b.memory.largest
+	if waits {
+		e = b.memory.estimate(rule)
 	}
-	return left
+	if e > b.left {
+		return false
+	}
+	b.left -= e
+	return true
 }

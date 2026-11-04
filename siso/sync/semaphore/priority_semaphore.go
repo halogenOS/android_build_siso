@@ -7,6 +7,8 @@ package semaphore
 import (
 	"container/heap"
 	"context"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +28,7 @@ const (
 // request represents a pending request in the priority queue.
 type request struct {
 	rank  Rank
+	tag   string // see DoReportingWaiter
 	ready chan int
 	index int // The index of the request in the heap.
 	state atomic.Int32
@@ -111,6 +114,9 @@ type Prioritized struct {
 	used     countOverTime // held slots
 	queued   countOverTime // requests waiting for a slot
 	freeTIDs []int
+	// heldTags are the tags of the requests that got the slots in use, by
+	// the thread id of the slot.
+	heldTags map[int]string
 	pq       priorityQueue
 	// nextSeq is the seq of the next request that waits.
 	nextSeq uint64
@@ -151,6 +157,7 @@ func NewPrioritized(name string, n int) *Prioritized {
 		used:         countOverTime{since: now},
 		queued:       countOverTime{since: now},
 		freeTIDs:     newTIDs(n),
+		heldTags:     make(map[int]string),
 		waitSpanName: "wait:" + name,
 		servSpanName: "serv:" + name,
 	}
@@ -168,11 +175,12 @@ func newTIDs(n int) []int {
 	return tids
 }
 
-// takeFreeTIDLocked takes a slot and returns its thread id. s.mu must be
-// held.
-func (s *Prioritized) takeFreeTIDLocked() int {
+// takeFreeTIDLocked takes a slot for a request with tag and returns its
+// thread id. s.mu must be held.
+func (s *Prioritized) takeFreeTIDLocked(tag string) int {
 	tid := s.freeTIDs[len(s.freeTIDs)-1]
 	s.freeTIDs = s.freeTIDs[:len(s.freeTIDs)-1]
+	s.heldTags[tid] = tag
 	s.used.set(s.used.n+1, time.Now())
 	return tid
 }
@@ -180,12 +188,12 @@ func (s *Prioritized) takeFreeTIDLocked() int {
 // WaitAcquire acquires a semaphore slot, waiting if necessary.
 // Higher weight requests are prioritized.
 func (s *Prioritized) WaitAcquire(ctx context.Context, weight int) (context.Context, func(error), error) {
-	return s.waitAcquire(ctx, weight, func(Waiter) {})
+	return s.waitAcquire(ctx, weight, "", func(Waiter) {})
 }
 
-// waitAcquire is WaitAcquire, and calls waiting with the request when the
-// request has to wait for a slot, before it waits.
-func (s *Prioritized) waitAcquire(ctx context.Context, weight int, waiting func(Waiter)) (context.Context, func(error), error) {
+// waitAcquire is WaitAcquire for a request with tag, and calls waiting with
+// the request when the request has to wait for a slot, before it waits.
+func (s *Prioritized) waitAcquire(ctx context.Context, weight int, tag string, waiting func(Waiter)) (context.Context, func(error), error) {
 	_, waitSpan := trace.NewSpan(ctx, s.waitSpanName)
 	waitSpan.SetAttr("weight", weight)
 	s.waits.Add(1)
@@ -196,7 +204,7 @@ func (s *Prioritized) waitAcquire(ctx context.Context, weight int, waiting func(
 	s.mu.Lock()
 	// If there's capacity, acquire immediately.
 	if s.used.n < s.capacity {
-		tid := s.takeFreeTIDLocked()
+		tid := s.takeFreeTIDLocked(tag)
 		s.mu.Unlock()
 		s.reqs.Add(1)
 		ctx, servSpan := trace.NewSpan(ctx, s.servSpanName)
@@ -208,6 +216,7 @@ func (s *Prioritized) waitAcquire(ctx context.Context, weight int, waiting func(
 	// Otherwise, wait in the priority queue.
 	req := &request{
 		rank: Rank{weight: weight, seq: s.nextSeq},
+		tag:  tag,
 		// A request gets one slot, so the send under s.mu never blocks.
 		// The caller can then call NextWaiting from waiting.
 		ready: make(chan int, 1),
@@ -275,10 +284,12 @@ func (s *Prioritized) privateRelease(tid int) {
 	// A slot held beyond a reduced capacity is not handed on.
 	if s.used.n <= s.capacity {
 		if req := s.popWaiterLocked(); req != nil {
+			s.heldTags[tid] = req.tag
 			req.ready <- tid
 			return
 		}
 	}
+	delete(s.heldTags, tid)
 	s.freeTIDs = append(s.freeTIDs, tid)
 	s.used.set(s.used.n-1, time.Now())
 }
@@ -357,15 +368,85 @@ func (s *Prioritized) SetCapacity(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.capacity = n
-	if missing := n - s.used.n - len(s.freeTIDs); missing > 0 {
-		s.freeTIDs = append(s.freeTIDs, newTIDs(missing)...)
-	}
+	s.addMissingTIDsLocked()
 	for s.used.n < s.capacity {
 		req := s.popWaiterLocked()
 		if req == nil {
 			return
 		}
-		req.ready <- s.takeFreeTIDLocked()
+		req.ready <- s.takeFreeTIDLocked(req.tag)
+	}
+}
+
+// LimitToHeld sets the capacity to the slots in use, or to most when that
+// is lower, and returns the tags of the requests that got the slots in use,
+// one for each slot, sorted. Until AddSlot adds a slot, a waiter gets a slot
+// only when a slot in use is released.
+func (s *Prioritized) LimitToHeld(most int) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.capacity = min(s.used.n, most)
+	return slices.Sorted(maps.Values(s.heldTags))
+}
+
+// AddSlot adds one slot when admit accepts it, and reports whether it added
+// one. While requests wait, admit gets the tag of the request that gets a
+// slot next and true, and that request gets the added slot. When the
+// request stops waiting before it gets the slot, admit gets the request
+// after it. While no request waits, admit gets false, and the slot is free
+// for a request to come. admit runs under the lock that also covers the
+// grant, so the slot goes to the request that admit accepted, and admit must
+// not call methods of s.
+func (s *Prioritized) AddSlot(admit func(tag string, waits bool) bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for {
+		req := s.nextWaiterLocked()
+		if req == nil {
+			if !admit("", false) {
+				return false
+			}
+			s.addSlotLocked()
+			return true
+		}
+		if !admit(req.tag, true) {
+			return false
+		}
+		heap.Pop(&s.pq)
+		if req.state.CompareAndSwap(stateWaiting, stateAcquired) {
+			s.queued.set(s.queued.n-1, time.Now())
+			s.addSlotLocked()
+			req.ready <- s.takeFreeTIDLocked(req.tag)
+			return true
+		}
+	}
+}
+
+// nextWaiterLocked returns the waiting request that gets a slot next, and
+// nil while no request waits. It removes the canceled requests in front of
+// that request from the queue. s.mu must be held.
+func (s *Prioritized) nextWaiterLocked() *request {
+	for s.pq.Len() > 0 {
+		if req := s.pq[0]; req.state.Load() == stateWaiting {
+			return req
+		}
+		heap.Pop(&s.pq)
+	}
+	return nil
+}
+
+// addSlotLocked raises the capacity to one slot above the slots in use, or
+// by one slot when it is above them already. s.mu must be held.
+func (s *Prioritized) addSlotLocked() {
+	s.capacity = max(s.capacity, s.used.n) + 1
+	s.addMissingTIDsLocked()
+}
+
+// addMissingTIDsLocked reserves thread ids for the slots of the capacity
+// that have none. s.mu must be held.
+func (s *Prioritized) addMissingTIDsLocked() {
+	if missing := s.capacity - s.used.n - len(s.freeTIDs); missing > 0 {
+		s.freeTIDs = append(s.freeTIDs, newTIDs(missing)...)
 	}
 }
 
@@ -419,16 +500,17 @@ func (s *Prioritized) NumRequests() int {
 
 // Do runs f under the semaphore with the given weight.
 func (s *Prioritized) Do(ctx context.Context, weight int, f func(ctx context.Context) error) error {
-	return s.DoReportingWaiter(ctx, weight, func(Waiter) {}, f)
+	return s.DoReportingWaiter(ctx, weight, "", func(Waiter) {}, f)
 }
 
-// DoReportingWaiter runs f under the semaphore with the given weight. When
-// the request has to wait for a slot, it first calls waiting with the
-// request, in the goroutine of the caller and before f. waiting may call
-// NextWaiting.
-func (s *Prioritized) DoReportingWaiter(ctx context.Context, weight int, waiting func(Waiter), f func(ctx context.Context) error) (err error) {
+// DoReportingWaiter runs f under the semaphore with the given weight, for
+// a request with tag, a value chosen by the caller that AddSlot and
+// LimitToHeld return for the request. When the request has to wait for a
+// slot, it first calls waiting with the request, in the goroutine of the
+// caller and before f. waiting may call NextWaiting.
+func (s *Prioritized) DoReportingWaiter(ctx context.Context, weight int, tag string, waiting func(Waiter), f func(ctx context.Context) error) (err error) {
 	var done func(error)
-	ctx, done, err = s.waitAcquire(ctx, weight, waiting)
+	ctx, done, err = s.waitAcquire(ctx, weight, tag, waiting)
 	if err != nil {
 		return err
 	}
