@@ -20,8 +20,6 @@ type stepMemory struct {
 	firstSteps map[string]chan struct{}
 	// largest is the largest estimate of any rule.
 	largest machineresources.Bytes
-	// waiting counts the steps waiting for a slot, by rule.
-	waiting map[string]int
 	// committed is the sum of the estimates of the running steps, as
 	// they were when each of them started.
 	committed machineresources.Bytes
@@ -29,11 +27,20 @@ type stepMemory struct {
 	running int
 }
 
+// stepQueue is the queue of the steps that wait for a slot of one
+// semaphore.
+type stepQueue struct {
+	held  int // slots held, by running steps and steps about to start
+	slots int // the most slots that may be held
+	// next are the estimates of the waiting steps that get a slot next,
+	// in the order in which they get it.
+	next []machineresources.Bytes
+}
+
 func newStepMemory() stepMemory {
 	return stepMemory{
 		byRule:     make(map[string]machineresources.Bytes),
 		firstSteps: make(map[string]chan struct{}),
-		waiting:    make(map[string]int),
 	}
 }
 
@@ -43,11 +50,6 @@ func (m *stepMemory) estimate(rule string) machineresources.Bytes {
 		return e
 	}
 	return m.largest
-}
-
-// queued records a step of rule that waits for a slot.
-func (m *stepMemory) queued(rule string) {
-	m.waiting[rule]++
 }
 
 // firstStepOf returns a channel to wait on before a step of rule may wait
@@ -73,17 +75,9 @@ func (m *stepMemory) firstStepDone(rule string) {
 	}
 }
 
-// left records that a waiting step of rule stopped waiting.
-func (m *stepMemory) left(rule string) {
-	if m.waiting[rule]--; m.waiting[rule] == 0 {
-		delete(m.waiting, rule)
-	}
-}
-
-// started records that a waiting step of rule got a slot, and returns the
+// started records that a step of rule got a slot, and returns the
 // estimate committed for it.
 func (m *stepMemory) started(rule string) machineresources.Bytes {
-	m.left(rule)
 	e := m.estimate(rule)
 	m.committed += e
 	m.running++
@@ -101,27 +95,66 @@ func (m *stepMemory) finished(rule string, committed, peak machineresources.Byte
 	}
 }
 
-// newSteps returns how many more steps fit in free memory at the estimate
-// of the largest waiting rule, and false while no step has finished, so no
-// estimate exists. used is the memory that the running steps use now. Each
-// running step may still grow to its estimate, so the growth left to them
-// is held back from free. granted is the number of slots held, which
-// includes steps that got a slot and did not start yet. The estimate of a
-// waiting step is held back for each of them.
-func (m *stepMemory) newSteps(free, used machineresources.Bytes, granted int) (int, bool) {
+// stepsFitting returns, for each of queues, the most steps that fit in free
+// memory, the steps holding its slots included, and false while no step has
+// finished, so no estimate exists. used is the memory that the running steps
+// use now. Each running step may still grow to its estimate, so the growth
+// left to them is held back from free. The steps that got a slot and did not
+// start yet are held back at the largest estimate, as their rules are not
+// known here.
+//
+// The waiting steps take turns first, in the order of their queues, and
+// then the steps still to come, at the largest estimate. A queue stops at a
+// waiting step that does not fit, as the steps behind it get a slot only
+// after it. As no estimate is above the largest, no step to come fits in
+// such a queue either.
+func (m *stepMemory) stepsFitting(free, used machineresources.Bytes, queues []stepQueue) ([]int, bool) {
 	if m.largest == 0 {
-		return 0, false
+		return nil, false
 	}
-	// With no step waiting, the largest estimate of any rule sizes the
-	// steps to come.
-	next := m.largest
-	if len(m.waiting) > 0 {
-		next = 0
-		for rule := range m.waiting {
-			next = max(next, m.estimate(rule))
+	fitting := make([]int, 0, len(queues))
+	granted := 0
+	for _, q := range queues {
+		fitting = append(fitting, q.held)
+		granted += q.held
+	}
+	reserved := m.committed - min(m.committed, used) + machineresources.Bytes(max(0, granted-m.running))*m.largest
+	left := free - min(free, reserved)
+	left = takeTurns(left, queues, fitting, func(q stepQueue, fitting int) (machineresources.Bytes, bool) {
+		if waiting := fitting - q.held; waiting < len(q.next) {
+			return q.next[waiting], true
+		}
+		return 0, false
+	})
+	takeTurns(left, queues, fitting, func(stepQueue, int) (machineresources.Bytes, bool) {
+		return m.largest, true
+	})
+	return fitting, true
+}
+
+// takeTurns lets each of queues in turn add one step to its count in
+// fitting, at the estimate that next returns for its count, while the step
+// fits in left and the queue has a free slot. A queue for which next
+// returns false adds no more steps. It returns the memory left. So that
+// each queue grows while memory is free, no queue adds a second step before
+// every queue had its turn.
+func takeTurns(left machineresources.Bytes, queues []stepQueue, fitting []int, next func(q stepQueue, fitting int) (machineresources.Bytes, bool)) machineresources.Bytes {
+	// The memory left only shrinks, so a step that did not fit in one turn
+	// does not fit in a later one.
+	for added := true; added; {
+		added = false
+		for i, q := range queues {
+			if fitting[i] >= q.slots {
+				continue
+			}
+			estimate, ok := next(q, fitting[i])
+			if !ok || estimate > left {
+				continue
+			}
+			left -= estimate
+			fitting[i]++
+			added = true
 		}
 	}
-	held := m.committed - min(m.committed, used) + machineresources.Bytes(max(0, granted-m.running))*next
-	room := free - min(free, held)
-	return int(room / next), true
+	return left
 }

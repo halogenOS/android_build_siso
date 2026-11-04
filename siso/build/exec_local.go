@@ -21,6 +21,7 @@ import (
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 	"go.chromium.org/build/siso/reapi/digest"
+	"go.chromium.org/build/siso/sync/semaphore"
 )
 
 func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
@@ -95,17 +96,19 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	}
 
 	var ticket *slotTicket
+	waiting := func(semaphore.Waiter) {}
 	if b.localSlotSizer != nil {
 		ticket = b.localSlotSizer.queue(sema, step.def.ActionName())
 		defer ticket.leave()
 		if err := ticket.awaitEstimate(ctx); err != nil {
 			return err
 		}
+		waiting = ticket.wait
 	}
 	queueTime := time.Now()
 	var dur time.Duration
 	step.setPhase(phase.wait())
-	err = b.inputReadAhead.do(ctx, sema, step.weight, step.cmd.ExecRoot, step.cmd.AllInputs(), func(ctx context.Context) error {
+	err = b.inputReadAhead.do(ctx, sema, step.weight, waiting, step.cmd.ExecRoot, step.cmd.AllInputs(), func(ctx context.Context) error {
 		if ticket != nil {
 			if cgroup := ticket.start(ctx); cgroup != nil {
 				step.cmd.Cgroup = cgroup.Dir()
