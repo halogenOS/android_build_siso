@@ -12,7 +12,9 @@ import (
 // ReadFreeMemory returns the memory that processes started by this process
 // can still use: the least room left under the memory limit of any cgroup
 // that contains this process, and at most the memory available on the
-// machine. Page cache on the reclaim lists counts as free.
+// machine. The memory of the machine above the limit of a cgroup is left to
+// the processes outside it, so the room on the machine shrinks by that
+// part. Page cache on the reclaim lists counts as free.
 func (r *Reader) ReadFreeMemory() (Bytes, error) {
 	meminfo, err := r.proc.Meminfo()
 	if err != nil {
@@ -21,7 +23,11 @@ func (r *Reader) ReadFreeMemory() (Bytes, error) {
 	if meminfo.MemAvailableBytes == nil {
 		return 0, errors.New("/proc/meminfo has no MemAvailable")
 	}
-	free := Bytes(*meminfo.MemAvailableBytes)
+	if meminfo.MemTotalBytes == nil {
+		return 0, errors.New("/proc/meminfo has no MemTotal")
+	}
+	available, total := Bytes(*meminfo.MemAvailableBytes), Bytes(*meminfo.MemTotalBytes)
+	free := available
 	for _, dir := range r.cgroupDirs {
 		limit, limited, err := readCgroupLimit(dir)
 		if err != nil {
@@ -37,7 +43,8 @@ func (r *Reader) ReadFreeMemory() (Bytes, error) {
 		if !accounted {
 			return 0, fmt.Errorf("cgroup %s limits memory without memory.current", dir)
 		}
-		free = min(free, limit-min(limit, used))
+		outside := total - min(total, limit)
+		free = min(free, limit-min(limit, used), available-min(available, outside))
 	}
 	return free, nil
 }
