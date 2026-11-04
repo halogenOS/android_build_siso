@@ -29,15 +29,17 @@ import (
 // step used. Each time a step finishes, and each time the kernel reports
 // that memory reached a cgroup limit, it limits the slots of each semaphore
 // to the waiting steps that get them next and fit in the free memory, by
-// the memory that earlier steps running the same Ninja rules used. Where
-// steps cannot run in cgroups of their own, the slots do not grow above the
-// start count.
+// the memory that each step used when it last ran, or else that earlier
+// steps running the same Ninja rule used. The peaks of the steps are kept
+// in a file from one build to the next. Where steps cannot run in cgroups
+// of their own, the slots do not grow above the start count.
 type localSlotSizer struct {
 	reader     *machineresources.Reader
 	most       int // the most local slots a build may reach
 	initial    int // local slots at the start of a build
 	local      *semaphore.Prioritized
 	cgroupRoot *stepcgroup.Root // see LocalSizing
+	peaksFile  string           // see LocalSizing
 
 	mu    sync.Mutex
 	pools []sizedPool
@@ -89,7 +91,7 @@ type sizedSemaphore struct {
 // the slots in use up.
 type resizing struct {
 	semas []*sizedSemaphore
-	// held are the Ninja rules run by the steps that got the slots in use,
+	// held are the first outputs of the steps that got the slots in use,
 	// one for each slot.
 	held []string
 }
@@ -117,16 +119,18 @@ func newLocalSlotSizer(local *semaphore.Prioritized, sizing LocalSizing) *localS
 		initial:    local.Capacity(),
 		local:      local,
 		cgroupRoot: sizing.cgroupRoot,
+		peaksFile:  sizing.peaksFile,
 	}
 }
 
-// start starts sizing the local slots and pools for one build.
-func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool) {
+// start starts sizing the local slots and pools for one build. hasStep
+// reports whether the build graph still has the step with a first output,
+// as the Ninja files name it.
+func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool, hasStep func(output string) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pools = pools
 	s.count = s.initial
-	s.memory = newStepMemory()
 	if s.cgroupRoot != nil {
 		cgroups, err := s.cgroupRoot.OpenPool()
 		if err != nil {
@@ -134,6 +138,7 @@ func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool) {
 		}
 		s.cgroups = cgroups
 	}
+	s.memory = newStepMemory(s.recordedPeaks(ctx, hasStep))
 	s.reservedThreads = runtimex.ReserveBlockingThreads(s.blockingThreads(s.count))
 	s.startWindow(ctx)
 	events, err := s.reader.OpenMemoryEvents()
@@ -150,7 +155,18 @@ func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool) {
 	clog.Infof(ctx, "local slots start at %d, sized up to %d from %.1f CPUs and the free memory", s.count, s.most, s.reader.CPUs())
 }
 
-// stop stops sizing and returns the reserved threads.
+// recordedPeaks returns the peaks that the steps of the graph used when
+// they last ran in earlier builds, by first output, and none where steps
+// cannot run in cgroups of their own.
+func (s *localSlotSizer) recordedPeaks(ctx context.Context, hasStep func(output string) bool) map[string]stepPeak {
+	if s.cgroups == nil {
+		return make(map[string]stepPeak)
+	}
+	return loadStepPeaks(ctx, s.peaksFile, hasStep)
+}
+
+// stop stops sizing, saves the peaks of the steps and returns the reserved
+// threads.
 func (s *localSlotSizer) stop(ctx context.Context) {
 	if s.events != nil {
 		if err := s.events.Interrupt(); err != nil {
@@ -167,6 +183,9 @@ func (s *localSlotSizer) stop(ctx context.Context) {
 	runtimex.ReleaseBlockingThreads(s.reservedThreads)
 	s.reservedThreads = 0
 	if s.cgroups != nil {
+		if err := saveStepPeaks(s.peaksFile, s.memory.peaks); err != nil {
+			clog.Warningf(ctx, "local slots: could not save the memory peaks of the steps: %v", err)
+		}
 		if err := s.cgroups.Close(); err != nil {
 			clog.Warningf(ctx, "local slots: could not remove the cgroups of the steps: %v", err)
 		}
@@ -197,7 +216,7 @@ func (s *localSlotSizer) watchMemory(ctx context.Context) {
 type slotTicket struct {
 	sizer     *localSlotSizer
 	sema      *semaphore.Prioritized
-	rule      string
+	step      localStep
 	committed machineresources.Bytes // estimate committed while it runs
 	cgroup    *stepcgroup.Cgroup
 	// first is whether the step runs first of its rule, as the rule has
@@ -205,16 +224,19 @@ type slotTicket struct {
 	first bool
 }
 
-// newTicket returns the ticket for a step running rule, which waits for a
-// slot of sema. Call leave on the returned ticket once the step no longer
-// waits or runs.
-func (s *localSlotSizer) newTicket(sema *semaphore.Prioritized, rule string) *slotTicket {
-	return &slotTicket{sizer: s, sema: sema, rule: rule}
+// newTicket returns the ticket for step, which waits for a slot of sema
+// with the first output of step as the tag of its request. Call leave on
+// the returned ticket once the step no longer waits or runs.
+func (s *localSlotSizer) newTicket(sema *semaphore.Prioritized, step localStep) *slotTicket {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.memory.track(step)
+	return &slotTicket{sizer: s, sema: sema, step: step}
 }
 
-// awaitEstimate waits until the step may wait for a slot: at once when its
-// rule has an estimate, or when steps run without cgroups of their own, and
-// otherwise once a step of the rule that runs first finished.
+// awaitEstimate waits until the step may wait for a slot: at once when it
+// or its rule has an estimate, or when steps run without cgroups of their
+// own, and otherwise once a step of the rule that runs first finished.
 func (t *slotTicket) awaitEstimate(ctx context.Context) error {
 	s := t.sizer
 	for {
@@ -223,7 +245,7 @@ func (t *slotTicket) awaitEstimate(ctx context.Context) error {
 			s.mu.Unlock()
 			return nil
 		}
-		done, first := s.memory.firstStepOf(t.rule)
+		done, first := s.memory.firstStepOf(t.step)
 		t.first = first
 		s.mu.Unlock()
 		if done == nil {
@@ -243,7 +265,8 @@ func (t *slotTicket) start(ctx context.Context) *stepcgroup.Cgroup {
 	s := t.sizer
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t.committed = s.memory.started(t.rule)
+	t.committed = s.memory.started(t.step.output)
+	clog.Infof(ctx, "local step %s starts at an estimate of %d MiB", t.step.output, t.committed.MiB())
 	if s.cgroups == nil {
 		return nil
 	}
@@ -260,23 +283,19 @@ func (t *slotTicket) start(ctx context.Context) *stepcgroup.Cgroup {
 // step releases the slot.
 func (t *slotTicket) finish(ctx context.Context) {
 	s := t.sizer
-	var peak machineresources.Bytes
-	if t.cgroup != nil {
-		var err error
-		peak, err = t.cgroup.Peak()
-		if err != nil {
-			clog.Warningf(ctx, "local slots: %v", err)
-		}
-	}
+	peak, measured := t.readPeak(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if t.cgroup != nil {
 		s.cgroups.Put(t.cgroup)
 		t.cgroup = nil
 	}
-	s.memory.finished(t.rule, t.committed, peak)
+	s.memory.finished(t.step.output, t.committed)
+	if measured {
+		s.memory.measured(t.step, peak)
+	}
 	if t.first {
-		s.memory.firstStepDone(t.rule)
+		s.memory.firstStepDone(t.step.rule)
 		t.first = false
 	}
 	if t.sema == s.local {
@@ -289,14 +308,29 @@ func (t *slotTicket) finish(ctx context.Context) {
 	s.followMemory(ctx)
 }
 
-// leave records that a step stopped waiting without getting a slot. It
-// does nothing for a step that got a slot.
+// readPeak returns the most memory that the step used, and false where it
+// ran without a cgroup of its own or the read failed.
+func (t *slotTicket) readPeak(ctx context.Context) (machineresources.Bytes, bool) {
+	if t.cgroup == nil {
+		return 0, false
+	}
+	peak, err := t.cgroup.Peak()
+	if err != nil {
+		clog.Warningf(ctx, "local slots: %v", err)
+		return 0, false
+	}
+	return peak, true
+}
+
+// leave records that the step no longer waits or runs, also when it
+// stopped waiting without getting a slot.
 func (t *slotTicket) leave() {
 	s := t.sizer
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.memory.untrack(t.step)
 	if t.first {
-		s.memory.firstStepDone(t.rule)
+		s.memory.firstStepDone(t.step.rule)
 		t.first = false
 	}
 }
@@ -388,9 +422,9 @@ func slotsForCPU(now slotMeasurement) int {
 }
 
 // followMemory sets the capacities of the semaphores to count, or lower
-// where fewer steps fit in the free memory. While no step has finished, and
-// where steps cannot run in cgroups of their own, no capacity grows above
-// the start count.
+// where fewer steps fit in the free memory. While no rule has an estimate,
+// and where steps cannot run in cgroups of their own, no capacity grows
+// above the start count.
 func (s *localSlotSizer) followMemory(ctx context.Context) {
 	now, err := s.readMemory()
 	if err != nil {
@@ -463,11 +497,11 @@ func (r *resizing) limitToHeld(sema *semaphore.Prioritized, slots int) {
 // without a slot in use then gets one, so that a step which does not fit
 // in the free memory still runs alone.
 func (r *resizing) fitToMemory(budget *memoryBudget) {
-	r.addInTurns(func(_ *sizedSemaphore, rule string, waits bool) bool {
-		return waits && budget.admit(rule, waits)
+	r.addInTurns(func(_ *sizedSemaphore, output string, waits bool) bool {
+		return waits && budget.admit(output, waits)
 	})
-	r.addInTurns(func(_ *sizedSemaphore, rule string, waits bool) bool {
-		return budget.admit(rule, waits)
+	r.addInTurns(func(_ *sizedSemaphore, output string, waits bool) bool {
+		return budget.admit(output, waits)
 	})
 	r.addInTurns(func(q *sizedSemaphore, _ string, _ bool) bool {
 		return q.granted == 0
@@ -483,19 +517,19 @@ func (r *resizing) addUpTo(n int) {
 }
 
 // addInTurns adds one slot per semaphore in turn, below its slots for
-// count, while admit accepts the slot. admit gets the Ninja rule run by the
+// count, while admit accepts the slot. admit gets the first output of the
 // waiting step that gets the slot and true, or false while no step waits,
 // as semaphore.Prioritized.AddSlot passes them. So that each semaphore
 // grows while memory is free, a semaphore gets a second slot only after
 // every semaphore had a turn.
-func (r *resizing) addInTurns(admit func(q *sizedSemaphore, rule string, waits bool) bool) {
+func (r *resizing) addInTurns(admit func(q *sizedSemaphore, output string, waits bool) bool) {
 	for added := true; added; {
 		added = false
 		for _, q := range r.semas {
 			if q.granted >= q.slots {
 				continue
 			}
-			if q.sema.AddSlot(func(rule string, waits bool) bool { return admit(q, rule, waits) }) {
+			if q.sema.AddSlot(func(output string, waits bool) bool { return admit(q, output, waits) }) {
 				q.granted++
 				added = true
 			}

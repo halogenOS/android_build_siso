@@ -155,13 +155,13 @@ func (r *inputReadAhead) stop() {
 	r.workers.Wait()
 }
 
-// do runs f under sema with weight for a step running the Ninja rule
-// rule, with the inputs below execRoot, and reads those input files into
-// the page cache while the step waits for a slot. The request for the slot
-// has rule as its tag. With a nil r, it only runs f under sema.
-func (r *inputReadAhead) do(ctx context.Context, sema *semaphore.Prioritized, rule string, weight int, execRoot string, inputs []string, f func(ctx context.Context) error) error {
+// do runs f under sema with weight for a step with the inputs below
+// execRoot, and reads those input files into the page cache while the step
+// waits for a slot. The request for the slot has tag as its tag. With a nil
+// r, it only runs f under sema.
+func (r *inputReadAhead) do(ctx context.Context, sema *semaphore.Prioritized, tag string, weight int, execRoot string, inputs []string, f func(ctx context.Context) error) error {
 	if r == nil {
-		return sema.DoReportingWaiter(ctx, weight, rule, func(semaphore.Waiter) {}, f)
+		return sema.DoReportingWaiter(ctx, weight, tag, func(semaphore.Waiter) {}, f)
 	}
 	var t *readAheadTicket
 	defer func() {
@@ -169,7 +169,7 @@ func (r *inputReadAhead) do(ctx context.Context, sema *semaphore.Prioritized, ru
 			t.leave()
 		}
 	}()
-	return sema.DoReportingWaiter(ctx, weight, rule, func(waiter semaphore.Waiter) {
+	return sema.DoReportingWaiter(ctx, weight, tag, func(waiter semaphore.Waiter) {
 		t = r.queue(sema, waiter, execRoot, inputs)
 	}, func(ctx context.Context) error {
 		if t != nil {

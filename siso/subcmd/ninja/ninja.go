@@ -207,6 +207,10 @@ func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock fu
 	return buildPath, doneLock, resetCrashOutput, nil
 }
 
+// stepMemoryFile keeps the memory peaks of local steps between builds,
+// relative to -state_dir.
+const stepMemoryFile = ".siso_step_memory"
+
 func (c *Command) computeLimits(ctx context.Context) build.Limits {
 	// compute default limits based on fstype of work dir (e.g. artfs),
 	// not of exec root.
@@ -248,7 +252,7 @@ func (c *Command) computeLimits(ctx context.Context) build.Limits {
 	if limits.SizesLocal() && c.runsLocalSteps() {
 		cgroupRoot, cgroupErr = stepcgroup.Delegate(ctx)
 	}
-	limits.SizeLocal(ctx, c.remoteFiles(limits), cgroupRoot, cgroupErr)
+	limits.SizeLocal(ctx, c.remoteFiles(limits), cgroupRoot, cgroupErr, filepath.Join(c.stateDir, stepMemoryFile))
 	c.checkResourceLimits(ctx, limits)
 	return limits
 }

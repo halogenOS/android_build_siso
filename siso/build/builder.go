@@ -609,7 +609,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		clog.Infof(ctx, "limit %s -> %s=%d", k, name, pool.slots.Capacity())
 	}
 	if b.localSlotSizer != nil {
-		b.localSlotSizer.start(ctx, sizedPools)
+		b.localSlotSizer.start(ctx, sizedPools, b.graph.HasStep)
 		defer b.localSlotSizer.stop(ctx)
 	}
 	readAhead, readAheadErr := startInputReadAhead(ctx, b.path.ExecRoot)

@@ -518,6 +518,17 @@ func (g *Graph) TargetPath(ctx context.Context, target build.Target) (string, er
 	return g.globals.targetPath(node), nil
 }
 
+// HasStep reports whether a step of the graph writes output, a path as the
+// Ninja files name it.
+func (g *Graph) HasStep(output string) bool {
+	n, ok := g.globals.nstate.LookupNodeByPath(output)
+	if !ok {
+		return false
+	}
+	_, ok = n.InEdge()
+	return ok
+}
+
 func (g *globals) targetPath(node *ninjautil.Node) string {
 	p := g.targetPaths[node.ID()]
 	if p != "" {

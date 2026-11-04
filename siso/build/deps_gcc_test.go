@@ -35,6 +35,8 @@ func (fakeGraph) TargetPath(ctx context.Context, target Target) (string, error) 
 	return "", errors.New("not implemented")
 }
 
+func (fakeGraph) HasStep(string) bool { return false }
+
 func (fakeGraph) Edge(ctx context.Context, target Target, next StepDef) (*Edge, error) {
 	return nil, errors.New("not implemented")
 }

@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: The halogenOS Project
+// SPDX-License-Identifier: BSD-3-Clause
+
+syntax = "proto3";
+
+package siso.build;
+
+option go_package = "go.chromium.org/build/siso/build/proto";
+
+// StepMemory is the most memory that each local step used when it last ran
+// in a cgroup of its own, by the Ninja rule of the step.
+message StepMemory {
+  repeated RuleSteps rules = 1;
+}
+
+// RuleSteps are the steps of one Ninja rule.
+message RuleSteps {
+  string rule = 1;
+  repeated StepPeak steps = 2;
+}
+
+// StepPeak is the most memory that one step used.
+message StepPeak {
+  // output is the first output of the step, as the Ninja files name it.
+  string output = 1;
+  uint64 peak_bytes = 2;
+}

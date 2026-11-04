@@ -66,6 +66,10 @@ type Graph interface {
 	// TargetPath returns exec-root relative path of target.
 	TargetPath(context.Context, Target) (string, error)
 
+	// HasStep reports whether a step of the graph writes output, a path
+	// as the Ninja files name it.
+	HasStep(output string) bool
+
 	// Edge creates new Edge for the target.
 	// if err is ErrTargetIsSource, target is source and no step to
 	// generate the target.
