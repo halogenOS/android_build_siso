@@ -6,7 +6,10 @@ package machineresources
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 )
 
 // ReadFreeMemory returns the memory that processes started by this process
@@ -14,7 +17,9 @@ import (
 // that contains this process, and at most the memory available on the
 // machine. The memory of the machine above the limit of a cgroup is left to
 // the processes outside it, so the room on the machine shrinks by that
-// part. Page cache on the reclaim lists counts as free.
+// part. Page cache on the reclaim lists counts as free, and so does the
+// memory taken by a memory balloon of a virtual machine, which the balloon
+// gives back when the memory runs short.
 func (r *Reader) ReadFreeMemory() (Bytes, error) {
 	meminfo, err := r.proc.Meminfo()
 	if err != nil {
@@ -26,7 +31,11 @@ func (r *Reader) ReadFreeMemory() (Bytes, error) {
 	if meminfo.MemTotalBytes == nil {
 		return 0, errors.New("/proc/meminfo has no MemTotal")
 	}
-	available, total := Bytes(*meminfo.MemAvailableBytes), Bytes(*meminfo.MemTotalBytes)
+	balloon, err := readBalloon()
+	if err != nil {
+		return 0, err
+	}
+	available, total := Bytes(*meminfo.MemAvailableBytes)+balloon, Bytes(*meminfo.MemTotalBytes)
 	free := available
 	for _, dir := range r.cgroupDirs {
 		limit, limited, err := readCgroupLimit(dir)
@@ -47,6 +56,33 @@ func (r *Reader) ReadFreeMemory() (Bytes, error) {
 		free = min(free, limit-min(limit, used), available-min(available, outside))
 	}
 	return free, nil
+}
+
+// readBalloon returns the memory taken by the memory balloon, which
+// /proc/meminfo reports as Balloon. It returns 0 on a machine without one,
+// where /proc/meminfo has no Balloon line.
+func readBalloon() (Bytes, error) {
+	const path = "/proc/meminfo"
+	buf, err := os.ReadFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("could not read %s: %w", path, err)
+	}
+	for line := range strings.Lines(string(buf)) {
+		value, ok := strings.CutPrefix(line, "Balloon:")
+		if !ok {
+			continue
+		}
+		kib, ok := strings.CutSuffix(strings.TrimSpace(value), " kB")
+		if !ok {
+			return 0, fmt.Errorf("could not parse Balloon in %s: %q", path, value)
+		}
+		n, err := strconv.ParseUint(kib, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("could not parse Balloon in %s: %w", path, err)
+		}
+		return Bytes(n) * 1024, nil
+	}
+	return 0, nil
 }
 
 // ReadCgroupUsed returns the memory used in the cgroup v2 cgroup in dir,
