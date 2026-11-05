@@ -21,21 +21,11 @@ import (
 // memory taken by a memory balloon of a virtual machine, which the balloon
 // gives back when the memory runs short.
 func (r *Reader) ReadFreeMemory() (Bytes, error) {
-	meminfo, err := r.proc.Meminfo()
-	if err != nil {
-		return 0, fmt.Errorf("could not read /proc/meminfo: %w", err)
-	}
-	if meminfo.MemAvailableBytes == nil {
-		return 0, errors.New("/proc/meminfo has no MemAvailable")
-	}
-	if meminfo.MemTotalBytes == nil {
-		return 0, errors.New("/proc/meminfo has no MemTotal")
-	}
-	balloon, err := readBalloon()
+	meminfo, err := readMemInfo()
 	if err != nil {
 		return 0, err
 	}
-	available, total := Bytes(*meminfo.MemAvailableBytes)+balloon, Bytes(*meminfo.MemTotalBytes)
+	available, total := meminfo.available+meminfo.balloon, meminfo.total
 	free := available
 	for _, dir := range r.cgroupDirs {
 		limit, limited, err := readCgroupLimit(dir)
@@ -58,31 +48,54 @@ func (r *Reader) ReadFreeMemory() (Bytes, error) {
 	return free, nil
 }
 
-// readBalloon returns the memory taken by the memory balloon, which
-// /proc/meminfo reports as Balloon. It returns 0 on a machine without one,
-// where /proc/meminfo has no Balloon line.
-func readBalloon() (Bytes, error) {
+// memInfo contains the lines of /proc/meminfo that ReadFreeMemory uses.
+type memInfo struct {
+	available Bytes // MemAvailable
+	total     Bytes // MemTotal
+	// balloon is the memory taken by the memory balloon, which
+	// /proc/meminfo reports as Balloon. It is 0 on a machine without one,
+	// where /proc/meminfo has no Balloon line.
+	balloon Bytes
+}
+
+// readMemInfo reads /proc/meminfo once. It fails when MemAvailable or
+// MemTotal is missing.
+func readMemInfo() (memInfo, error) {
 	const path = "/proc/meminfo"
 	buf, err := os.ReadFile(path)
 	if err != nil {
-		return 0, fmt.Errorf("could not read %s: %w", path, err)
+		return memInfo{}, fmt.Errorf("could not read %s: %w", path, err)
 	}
+	var info memInfo
+	fields := map[string]*Bytes{
+		"MemAvailable": &info.available,
+		"MemTotal":     &info.total,
+		"Balloon":      &info.balloon,
+	}
+	found := make(map[string]bool)
 	for line := range strings.Lines(string(buf)) {
-		value, ok := strings.CutPrefix(line, "Balloon:")
-		if !ok {
+		key, value, ok := strings.Cut(line, ":")
+		field, wanted := fields[key]
+		if !ok || !wanted {
 			continue
 		}
 		kib, ok := strings.CutSuffix(strings.TrimSpace(value), " kB")
 		if !ok {
-			return 0, fmt.Errorf("could not parse Balloon in %s: %q", path, value)
+			return memInfo{}, fmt.Errorf("could not parse %s in %s: %q", key, path, value)
 		}
 		n, err := strconv.ParseUint(kib, 10, 64)
 		if err != nil {
-			return 0, fmt.Errorf("could not parse Balloon in %s: %w", path, err)
+			return memInfo{}, fmt.Errorf("could not parse %s in %s: %w", key, path, err)
 		}
-		return Bytes(n) * 1024, nil
+		*field = Bytes(n) * 1024
+		found[key] = true
 	}
-	return 0, nil
+	for _, key := range []string{"MemAvailable", "MemTotal"} {
+		if !found[key] {
+			return memInfo{}, fmt.Errorf("%s has no %s", path, key)
+		}
+	}
+	return info, nil
 }
 
 // readCgroupUsed returns the memory used in the cgroup v2 cgroup in dir,
