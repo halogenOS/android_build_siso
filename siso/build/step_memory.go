@@ -4,6 +4,7 @@
 package build
 
 import (
+	"math"
 	"slices"
 
 	"go.chromium.org/build/siso/machineresources"
@@ -23,6 +24,10 @@ type stepEstimates struct {
 	byRule map[ninjaRule]machineresources.Bytes
 	// largest is the largest estimate of any rule.
 	largest machineresources.Bytes
+	// smallest is the smallest peak set so far, a lower bound of every
+	// estimate. It is only ever lowered, and it is the largest value of
+	// Bytes while no peak was set, as no step can fit below it then.
+	smallest machineresources.Bytes
 }
 
 // ninjaRule is the name of a Ninja rule.
@@ -45,8 +50,11 @@ type recordedPeak struct {
 type memoryUse struct {
 	free machineresources.Bytes
 	// growth is the memory that the running steps may still take, as
-	// runningSteps.stillToGrow returns it.
+	// runningSteps.readUse returns it.
 	growth machineresources.Bytes
+	// used is the memory that the running steps use now, as
+	// runningSteps.readUse returns it.
+	used machineresources.Bytes
 }
 
 // runningSteps are the local steps that run, in start order.
@@ -74,14 +82,15 @@ func (r *runningSteps) ended(s *runningStep) {
 	r.steps = slices.DeleteFunc(r.steps, func(other *runningStep) bool { return other == s })
 }
 
-// stillToGrow returns the memory that the running steps may still take,
-// the sum of what each step may still take: the estimate set for it minus
-// the memory used now in the cgroup that it runs in, and the whole estimate
-// for a step without a separate cgroup, as the memory it uses is not
-// measured. A step past the estimate set for it adds nothing, so it does
-// not hide the memory that the other steps may still take.
-func (r *runningSteps) stillToGrow(estimates *stepEstimates) (machineresources.Bytes, error) {
-	var growth machineresources.Bytes
+// readUse returns the memory that the running steps may still take, and
+// the memory they use now in the cgroups they run in. growth is the sum of
+// what each step may still take: the estimate set for it minus the memory
+// used now in its cgroup, and the whole estimate for a step without a
+// separate cgroup, as the memory it uses is not measured. A step past the
+// estimate set for it adds nothing to growth, so it does not hide the
+// memory that the other steps may still take. used counts only the steps
+// in separate cgroups.
+func (r *runningSteps) readUse(estimates *stepEstimates) (growth, used machineresources.Bytes, err error) {
 	for _, s := range r.steps {
 		estimate := estimates.estimate(s.step)
 		if s.cgroup == nil {
@@ -90,17 +99,172 @@ func (r *runningSteps) stillToGrow(estimates *stepEstimates) (machineresources.B
 		}
 		current, err := s.cgroup.Current()
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		growth += estimate - min(estimate, current)
+		used += current
 	}
-	return growth, nil
+	return growth, used, nil
 }
 
 // memoryBudget is the free memory left for the steps that get a slot next.
 type memoryBudget struct {
 	estimates *stepEstimates
 	left      machineresources.Bytes
+	// ceiling is the most memory that can become free: the free memory
+	// and the memory that the running steps use now.
+	ceiling machineresources.Bytes
+	hold    *memoryHold
+}
+
+// newMemoryBudget returns the budget for the memory read in now, less
+// notStarted, the estimates of the steps that got a slot and did not start
+// yet. It ends the hold when the held step needs more than the most memory
+// that can become free, as such a step runs only alone.
+func newMemoryBudget(estimates *stepEstimates, hold *memoryHold, now memoryUse, notStarted machineresources.Bytes) memoryBudget {
+	b := memoryBudget{
+		estimates: estimates,
+		left:      now.free - min(now.free, now.growth+notStarted),
+		ceiling:   now.free + now.used,
+		hold:      hold,
+	}
+	hold.endAbove(b.ceiling, estimates)
+	return b
+}
+
+// waitingFit is how a waiting step fits in a memory budget.
+type waitingFit struct{ name string }
+
+var (
+	// stepFits: the step fits in the memory that it may take.
+	stepFits = waitingFit{"fits"}
+	// stepDoesNotFit: the step does not fit, and a step behind it in rank
+	// order may.
+	stepDoesNotFit = waitingFit{"does not fit"}
+	// noStepFits: neither the step nor any step behind it in rank order
+	// fits.
+	noStepFits = waitingFit{"no step fits"}
+)
+
+// fitWaiting returns how the step of ticket that waits at place fits in
+// the budget. A step that does not fit starts the hold, or takes it over
+// with the memory left over when it ranks before the held step in the same
+// semaphore, unless it needs more than the most memory that can become
+// free. The budget changes only once the step got the slot, as take
+// describes.
+func (b *memoryBudget) fitWaiting(ticket *slotTicket, place slotPlace) waitingFit {
+	e := b.estimates.estimate(ticket.step)
+	room := b.hold.available(b.hold.limits(ticket, place), b.left)
+	if e <= room {
+		return stepFits
+	}
+	if e <= b.ceiling {
+		b.hold.holdFor(ticket, place, b.left)
+	}
+	// The steps behind it may take at most room, as the hold limits each
+	// step that ranks after the held step.
+	if room < b.estimates.smallest {
+		return noStepFits
+	}
+	return stepDoesNotFit
+}
+
+// take subtracts the estimate of the step of ticket, which got a slot at
+// place after fitWaiting found that it fits.
+func (b *memoryBudget) take(ticket *slotTicket, place slotPlace) {
+	e := b.estimates.estimate(ticket.step)
+	b.hold.take(b.hold.limits(ticket, place), e)
+	b.left -= e
+}
+
+// takeComing subtracts the estimate for a step still to come, and reports
+// whether it fits. The step counts at the largest estimate, as it may run
+// any rule.
+func (b *memoryBudget) takeComing() bool {
+	e := b.estimates.largest
+	limited := b.hold.limitsComing()
+	if e > b.hold.available(limited, b.left) {
+		return false
+	}
+	b.hold.take(limited, e)
+	b.left -= e
+	return true
+}
+
+// memoryHold holds the memory that becomes free for one waiting step that
+// was passed over, as it did not fit in the memory left. While the hold
+// lasts, the other steps get only the memory that was left when the hold
+// started, less what they took of it since, so that they cannot make the
+// held step wait longer. A step that waits on the same semaphore and ranks
+// before the held step is not limited. The hold ends once the held step
+// gets a slot or stops waiting, or needs more than the most memory that can
+// become free.
+type memoryHold struct {
+	// held is the step held for, and nil while no hold lasts.
+	held *heldStep
+}
+
+// heldStep is a step that memory is held for.
+type heldStep struct {
+	ticket *slotTicket
+	place  slotPlace
+	// leftOver is the memory left for the other steps.
+	leftOver machineresources.Bytes
+}
+
+// holdFor starts the hold for the step of ticket that waits at place, with
+// left as the memory left over. When a hold lasts for a step that ranks
+// after it in the same semaphore, the hold moves to it with the memory left
+// over now.
+func (h *memoryHold) holdFor(ticket *slotTicket, place slotPlace, left machineresources.Bytes) {
+	switch {
+	case h.held == nil:
+		h.held = &heldStep{ticket: ticket, place: place, leftOver: left}
+	case place.before(h.held.place):
+		h.held = &heldStep{ticket: ticket, place: place, leftOver: h.held.leftOver}
+	}
+}
+
+// limits reports whether the hold limits the step of ticket that waits at
+// place to the memory left over.
+func (h *memoryHold) limits(ticket *slotTicket, place slotPlace) bool {
+	return h.held != nil && h.held.ticket != ticket && !place.before(h.held.place)
+}
+
+// limitsComing reports whether the hold limits a step still to come to the
+// memory left over.
+func (h *memoryHold) limitsComing() bool {
+	return h.held != nil
+}
+
+// available returns the memory of left that a step may take: all of it,
+// and at most the memory left over where the hold limits the step.
+func (h *memoryHold) available(limited bool, left machineresources.Bytes) machineresources.Bytes {
+	if limited {
+		return min(left, h.held.leftOver)
+	}
+	return left
+}
+
+// take subtracts e, the memory that a step takes, from the memory left
+// over where the hold limits the step.
+func (h *memoryHold) take(limited bool, e machineresources.Bytes) {
+	if limited {
+		h.held.leftOver -= e
+	}
+}
+
+func (h *memoryHold) end(ticket *slotTicket) {
+	if h.held != nil && h.held.ticket == ticket {
+		h.held = nil
+	}
+}
+
+// endAbove ends the hold when the held step needs more than ceiling.
+func (h *memoryHold) endAbove(ceiling machineresources.Bytes, estimates *stepEstimates) {
+	if h.held != nil && estimates.estimate(h.held.ticket.step) > ceiling {
+		h.held = nil
+	}
 }
 
 // newStepEstimates returns the estimates that start from the peaks that
@@ -108,8 +272,9 @@ type memoryBudget struct {
 // rule starts at the largest peak of the steps that run it.
 func newStepEstimates(recorded []recordedPeak) stepEstimates {
 	e := stepEstimates{
-		peaks:  make(map[StepOutput]machineresources.Bytes),
-		byRule: make(map[ninjaRule]machineresources.Bytes),
+		peaks:    make(map[StepOutput]machineresources.Bytes),
+		byRule:   make(map[ninjaRule]machineresources.Bytes),
+		smallest: math.MaxUint64,
 	}
 	for _, r := range recorded {
 		e.peaks[r.step.output] = r.peak
@@ -118,8 +283,10 @@ func newStepEstimates(recorded []recordedPeak) stepEstimates {
 	return e
 }
 
-// raiseRule raises the estimate of rule to peak.
+// raiseRule raises the estimate of rule to peak. Every peak set passes
+// here, so it also lowers the smallest peak.
 func (e *stepEstimates) raiseRule(rule ninjaRule, peak machineresources.Bytes) {
+	e.smallest = min(e.smallest, peak)
 	if peak > e.byRule[rule] {
 		e.byRule[rule] = peak
 		e.largest = max(e.largest, peak)
@@ -190,20 +357,4 @@ func (g *firstStepGate) done(rule ninjaRule) {
 		close(done)
 		delete(g.firstSteps, rule)
 	}
-}
-
-// admit reports whether the step of ticket, which gets a slot next, fits in
-// the memory left, and subtracts the estimate for the step when it fits. A
-// nil ticket is a step still to come, which counts at the largest estimate,
-// as it may run any rule.
-func (b *memoryBudget) admit(ticket *slotTicket) bool {
-	e := b.estimates.largest
-	if ticket != nil {
-		e = b.estimates.estimate(ticket.step)
-	}
-	if e > b.left {
-		return false
-	}
-	b.left -= e
-	return true
 }

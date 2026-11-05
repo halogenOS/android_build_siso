@@ -6,6 +6,7 @@ package build
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 
@@ -28,11 +29,13 @@ import (
 // Each step runs in a separate cgroup, which reports the most memory the
 // step used. Each time a step finishes, and each time the kernel reports
 // that memory reached a cgroup limit, it limits the slots of each semaphore
-// to the waiting steps that get them next and fit in the free memory, by
-// the memory that each step used when it last ran, or else that earlier
-// steps running the same Ninja rule used. The peaks of the steps are saved
-// in a file, which the next build reads. Where steps cannot run in separate
-// cgroups, the slots do not grow above the start count.
+// to the waiting steps that fit in the free memory, in rank order, by the
+// memory that each step used when it last ran, or else that earlier steps
+// running the same Ninja rule used. A step that does not fit is passed over,
+// and the memory that becomes free is held for it, as memoryHold describes.
+// The peaks of the steps are saved in a file, which the next build reads.
+// Where steps cannot run in separate cgroups, the slots do not grow above
+// the start count.
 type localSlotSizer struct {
 	reader     *machineresources.Reader
 	most       int // the most local slots a build may reach
@@ -52,6 +55,7 @@ type localSlotSizer struct {
 	estimates       stepEstimates
 	gate            firstStepGate
 	running         runningSteps
+	hold            memoryHold
 	// cgroups are the cgroups the steps run in. It is nil when steps
 	// cannot run in separate cgroups.
 	cgroups *stepcgroup.Pool
@@ -162,6 +166,7 @@ func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool, graph Gra
 	s.estimates = newStepEstimates(s.recordedPeaks(ctx, graph))
 	s.gate = newFirstStepGate()
 	s.running = runningSteps{}
+	s.hold = memoryHold{}
 	s.reservedThreads = runtimex.ReserveBlockingThreads(s.blockingThreads(s.count))
 	for _, sema := range s.semaphores() {
 		sema.RemoveReleasedSlots(func() { s.slotReleased(ctx, sema) })
@@ -376,6 +381,7 @@ func slotsForCPU(now slotMeasurement) int {
 // then gets one, as keepProgress describes.
 func (s *localSlotSizer) followMemory(ctx context.Context) {
 	previous := s.local.Capacity()
+	held := s.hold.held
 	r := s.limitToHeld()
 	now, err := s.readMemory()
 	budget, measured := memoryBudget{}, false
@@ -395,6 +401,25 @@ func (s *localSlotSizer) followMemory(ctx context.Context) {
 			previous, capacity, s.count, budget.left.MiB())
 	default:
 		clog.Infof(ctx, "local slots %d -> %d of %d, as the memory used by the steps is not measured", previous, capacity, s.count)
+	}
+	s.logHoldChange(ctx, held)
+}
+
+// logHoldChange logs the end of the hold for before, the step held for
+// until now, and the start of the hold that lasts now, where they differ.
+// s.mu must be held.
+func (s *localSlotSizer) logHoldChange(ctx context.Context, before *heldStep) {
+	now := s.hold.held
+	if now == before {
+		return
+	}
+	if before != nil {
+		clog.Infof(ctx, "local slots: memory is no longer held for %s, with %d MiB left over for the other steps",
+			before.ticket.step.output, before.leftOver.MiB())
+	}
+	if now != nil {
+		clog.Infof(ctx, "local slots: memory that becomes free is held for %s, which needs %d MiB, with %d MiB left over for the other steps",
+			now.ticket.step.output, s.estimates.estimate(now.ticket.step).MiB(), now.leftOver.MiB())
 	}
 }
 
@@ -432,13 +457,13 @@ func (s *localSlotSizer) budget(now memoryUse, held []*slotTicket) (memoryBudget
 	if s.estimates.largest == 0 {
 		return memoryBudget{}, false
 	}
-	reserved := now.growth
+	var notStarted machineresources.Bytes
 	for _, t := range held {
 		if t.running == nil {
-			reserved += s.estimates.estimate(t.step)
+			notStarted += s.estimates.estimate(t.step)
 		}
 	}
-	return memoryBudget{estimates: &s.estimates, left: now.free - min(now.free, reserved)}, true
+	return newMemoryBudget(&s.estimates, &s.hold, now, notStarted), true
 }
 
 // readMemory returns the memory read now, and nil where steps cannot run
@@ -451,11 +476,11 @@ func (s *localSlotSizer) readMemory() (*memoryUse, error) {
 	if err != nil {
 		return nil, err
 	}
-	growth, err := s.running.stillToGrow(&s.estimates)
+	growth, used, err := s.running.readUse(&s.estimates)
 	if err != nil {
 		return nil, err
 	}
-	return &memoryUse{free: free, growth: growth}, nil
+	return &memoryUse{free: free, growth: growth, used: used}, nil
 }
 
 // limitToHeld limits the capacity of the local semaphore and of each pool
@@ -480,14 +505,15 @@ func (r *resizing) limitToHeld(sema *slotSemaphore, slots int) {
 
 // fitToMemory adds the slots for the steps that fit in budget. The waiting
 // steps are counted first, with the semaphores counted in turn, and then
-// the steps still to come. A semaphore stops at a waiting step that does
-// not fit, as the steps behind it get a slot only after it.
+// the steps still to come. A semaphore passes over a waiting step that does
+// not fit, and asks about the steps behind it, as memoryBudget.fitWaiting
+// describes.
 func (r *resizing) fitToMemory(budget *memoryBudget) {
-	r.addInTurns(func(_ *sizedSemaphore, next *slotTicket) bool {
-		return next != nil && budget.admit(next)
+	r.addInTurns(func(q *sizedSemaphore) semaphore.Admitter[*slotTicket] {
+		return waitingStepAdmitter{sema: q.sema, budget: budget}
 	})
-	r.addInTurns(func(_ *sizedSemaphore, next *slotTicket) bool {
-		return budget.admit(next)
+	r.addInTurns(func(*sizedSemaphore) semaphore.Admitter[*slotTicket] {
+		return comingStepAdmitter{budget: budget}
 	})
 }
 
@@ -497,39 +523,107 @@ func (r *resizing) fitToMemory(budget *memoryBudget) {
 // semaphore whose last running step finished would get no slot until the
 // next sizing that fits them.
 func (r *resizing) keepProgress() {
-	r.addInTurns(func(q *sizedSemaphore, _ *slotTicket) bool {
-		return q.granted == 0
+	r.addInTurns(func(q *sizedSemaphore) semaphore.Admitter[*slotTicket] {
+		return countAdmitter{admit: q.granted == 0}
 	})
 }
 
 // addUpTo adds slots to each semaphore up to its slots for count, at most
 // n.
 func (r *resizing) addUpTo(n int) {
-	r.addInTurns(func(q *sizedSemaphore, _ *slotTicket) bool {
-		return q.granted < n
+	r.addInTurns(func(q *sizedSemaphore) semaphore.Admitter[*slotTicket] {
+		return countAdmitter{admit: q.granted < n}
 	})
 }
 
 // addInTurns adds one slot per semaphore in turn, below its slots for
-// count, while admit accepts the slot. admit gets the ticket of the waiting
-// step that gets the slot, or nil while no step waits, as
-// semaphore.Tagged.AddSlot passes it. So that each semaphore grows while
-// memory is free, a semaphore gets a second slot only after every
-// semaphore had a turn.
-func (r *resizing) addInTurns(admit func(q *sizedSemaphore, next *slotTicket) bool) {
+// count, while the admitter that admitterFor returns for the semaphore
+// admits a step for the slot. So that each semaphore grows while memory is
+// free, a semaphore gets a second slot only after every semaphore had a
+// turn.
+func (r *resizing) addInTurns(admitterFor func(q *sizedSemaphore) semaphore.Admitter[*slotTicket]) {
 	for added := true; added; {
 		added = false
 		for _, q := range r.semas {
 			if q.granted >= q.slots {
 				continue
 			}
-			if q.sema.AddSlot(func(next *slotTicket) bool { return admit(q, next) }) {
+			if q.sema.AddSlot(admitterFor(q)) {
 				q.granted++
 				added = true
 			}
 		}
 	}
 }
+
+// waitingStepAdmitter admits the waiting steps of sema that fit in budget,
+// and adds no free slot.
+type waitingStepAdmitter struct {
+	sema   *slotSemaphore
+	budget *memoryBudget
+}
+
+var _ semaphore.Admitter[*slotTicket] = waitingStepAdmitter{}
+
+// Waiting refuses a request without a ticket. The sizer makes a ticket for
+// every step that waits on its semaphores, and such a request gets a slot
+// only from keepProgress.
+func (a waitingStepAdmitter) Waiting(ticket *slotTicket, rank semaphore.Rank) semaphore.Admission {
+	if ticket == nil {
+		return semaphore.Refuse
+	}
+	switch fit := a.budget.fitWaiting(ticket, slotPlace{sema: a.sema, rank: rank}); fit {
+	case stepFits:
+		return semaphore.Admit
+	case stepDoesNotFit:
+		return semaphore.PassOver
+	case noStepFits:
+		return semaphore.Refuse
+	default:
+		panic(fmt.Sprintf("local slots: fitWaiting returned an unknown fit %v", fit))
+	}
+}
+
+func (a waitingStepAdmitter) Granted(ticket *slotTicket, rank semaphore.Rank) {
+	a.budget.take(ticket, slotPlace{sema: a.sema, rank: rank})
+}
+
+func (waitingStepAdmitter) FreeSlot() bool { return false }
+
+// comingStepAdmitter adds a free slot for a step still to come when it fits
+// in budget. The waiting steps were asked before, so it refuses them.
+type comingStepAdmitter struct {
+	budget *memoryBudget
+}
+
+var _ semaphore.Admitter[*slotTicket] = comingStepAdmitter{}
+
+func (comingStepAdmitter) Waiting(*slotTicket, semaphore.Rank) semaphore.Admission {
+	return semaphore.Refuse
+}
+
+func (comingStepAdmitter) Granted(*slotTicket, semaphore.Rank) {}
+
+func (a comingStepAdmitter) FreeSlot() bool { return a.budget.takeComing() }
+
+// countAdmitter admits the next waiting step, or adds a free slot, when
+// admit is set.
+type countAdmitter struct {
+	admit bool
+}
+
+var _ semaphore.Admitter[*slotTicket] = countAdmitter{}
+
+func (a countAdmitter) Waiting(*slotTicket, semaphore.Rank) semaphore.Admission {
+	if a.admit {
+		return semaphore.Admit
+	}
+	return semaphore.Refuse
+}
+
+func (countAdmitter) Granted(*slotTicket, semaphore.Rank) {}
+
+func (a countAdmitter) FreeSlot() bool { return a.admit }
 
 // reserveThreadsFor reserves the blocking threads for count local slots
 // and returns count, or the most slots above the current count that the

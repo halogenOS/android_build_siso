@@ -33,6 +33,18 @@ type slotTicket struct {
 	first bool
 }
 
+// slotPlace is the place of a waiting step: the semaphore it waits on, and
+// its rank there.
+type slotPlace struct {
+	sema *slotSemaphore
+	rank semaphore.Rank
+}
+
+// before reports whether p ranks before o in the same semaphore.
+func (p slotPlace) before(o slotPlace) bool {
+	return p.sema == o.sema && p.rank.Before(o.rank)
+}
+
 // newTicket returns the ticket for step, which waits for a slot. The ticket
 // is the tag of the request for the slot. Call leave on the returned ticket
 // once the step no longer waits or runs.
@@ -72,8 +84,18 @@ func (t *slotTicket) start(ctx context.Context) *stepcgroup.Cgroup {
 	s := t.sizer
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	t.endHold(ctx)
 	t.running = s.running.started(t.step, s.takeCgroup(ctx))
 	return t.running.cgroup
+}
+
+// endHold ends the hold when it lasts for the step. t.sizer.mu must be
+// held.
+func (t *slotTicket) endHold(ctx context.Context) {
+	s := t.sizer
+	before := s.hold.held
+	s.hold.end(t)
+	s.logHoldChange(ctx, before)
 }
 
 // takeCgroup returns a cgroup for a step to run in, and nil when steps run
@@ -145,10 +167,11 @@ func (t *slotTicket) readPeak(ctx context.Context) (machineresources.Bytes, bool
 
 // leave marks that the step no longer waits or runs, also when it stopped
 // waiting without getting a slot.
-func (t *slotTicket) leave() {
+func (t *slotTicket) leave(ctx context.Context) {
 	s := t.sizer
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	t.endHold(ctx)
 	if t.first {
 		s.gate.done(t.step.rule)
 		t.first = false

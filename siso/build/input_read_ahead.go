@@ -24,10 +24,12 @@ import (
 // there when it starts. A step starts when it gets a slot, whether those
 // files were read ahead or not.
 //
-// For each semaphore, it reads ahead for the waiting steps that get a slot
-// next, in the order in which the semaphore grants them slots. A step that
-// gets a slot without waiting is not read ahead. The window of a semaphore
-// is the number of steps that are read ahead. A step must be in the window
+// For each semaphore, it reads ahead for the waiting steps in rank order,
+// as semaphore.Tagged.NextWaiting returns them. A step passed over because
+// it does not fit in the free memory keeps its rank, so it takes a place in
+// the window while steps behind it get a slot first. A step that gets a
+// slot without waiting is not read ahead. The window of a semaphore is the
+// number of steps that are read ahead. A step must be in the window
 // one read time before it starts for the files it needs to be read when it
 // starts, so the window contains as many steps as start within one read
 // time. A waiting step that gets a slot before a step in the window
@@ -253,8 +255,8 @@ func (t *readAheadTicket) stopRead() {
 	}
 }
 
-// dispatchLocked fills the window of q with the waiting steps that get a
-// slot next, in the order in which the semaphore grants them. It sends the
+// dispatchLocked fills the window of q with the waiting steps in rank
+// order, as semaphore.Tagged.NextWaiting returns them. It sends the
 // steps in the window that wait behind it back to waiting, and starts a
 // worker for each step that enters the window, as long as q has fewer
 // workers than its window contains and blocking threads can be reserved. A

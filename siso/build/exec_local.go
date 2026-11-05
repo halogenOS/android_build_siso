@@ -97,7 +97,7 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	var ticket *slotTicket
 	if b.localSlotSizer != nil {
 		ticket = b.localSlotSizer.newTicket(slotStep{output: step.def.FirstOutput(), rule: ninjaRule(step.def.ActionName())})
-		defer ticket.leave()
+		defer ticket.leave(ctx)
 		if err := ticket.awaitEstimate(ctx); err != nil {
 			return err
 		}

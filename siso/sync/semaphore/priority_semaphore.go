@@ -7,6 +7,7 @@ package semaphore
 import (
 	"container/heap"
 	"context"
+	"iter"
 	"maps"
 	"slices"
 	"sync"
@@ -346,9 +347,10 @@ func (s *Tagged[T]) popWaiterLocked() *request[T] {
 	return nil
 }
 
-// NextWaiting returns the ranks of at most n waiting requests, those that
-// get a slot next, in the order in which they get it. It returns none for
-// an n below 1.
+// NextWaiting returns the ranks of at most n waiting requests, in rank
+// order, the order in which AddSlot asks about them. A request that AddSlot
+// passes over stays in the queue, so a request behind it can get a slot
+// first. It returns none for an n below 1.
 func (s *Tagged[T]) NextWaiting(n int) []Rank {
 	if n < 1 {
 		return nil
@@ -356,24 +358,37 @@ func (s *Tagged[T]) NextWaiting(n int) []Rank {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := make([]Rank, 0, min(n, s.pq.Len()))
-	// candidates are the indexes in s.pq whose parent was popped. The
-	// request that gets a slot first is on top.
-	candidates := heapIndexes[T]{pq: s.pq}
-	if s.pq.Len() > 0 {
-		candidates.indexes = []int{0}
-	}
-	for len(next) < n && candidates.Len() > 0 {
-		i := heap.Pop(&candidates).(int)
-		if s.pq[i].state.Load() == stateWaiting {
-			next = append(next, s.pq[i].rank)
-		}
-		for _, child := range []int{2*i + 1, 2*i + 2} {
-			if child < s.pq.Len() {
-				heap.Push(&candidates, child)
-			}
+	for req := range s.waitingLocked() {
+		next = append(next, req.rank)
+		if len(next) == n {
+			break
 		}
 	}
 	return next
+}
+
+// waitingLocked returns the waiting requests in rank order. The queue must
+// not change while the sequence is walked. s.mu must be held.
+func (s *Tagged[T]) waitingLocked() iter.Seq[*request[T]] {
+	return func(yield func(*request[T]) bool) {
+		// candidates are the indexes in s.pq whose parent was visited.
+		// The request that ranks first is on top.
+		candidates := heapIndexes[T]{pq: s.pq}
+		if s.pq.Len() > 0 {
+			candidates.indexes = []int{0}
+		}
+		for candidates.Len() > 0 {
+			i := heap.Pop(&candidates).(int)
+			if req := s.pq[i]; req.state.Load() == stateWaiting && !yield(req) {
+				return
+			}
+			for _, child := range []int{2*i + 1, 2*i + 2} {
+				if child < s.pq.Len() {
+					heap.Push(&candidates, child)
+				}
+			}
+		}
+	}
 }
 
 // heapIndexes implements heap.Interface on indexes into pq, ordered as pq
@@ -431,52 +446,70 @@ func (s *Tagged[T]) LimitToHeld(most int) []T {
 	return held
 }
 
-// AddSlot adds one slot when admit accepts it, and reports whether it added
-// one. While requests wait, admit gets the tag of the request that gets a
-// slot next, and that request gets the added slot. When the request stops
-// waiting before it gets the slot, admit gets the request after it. While
-// no request waits, admit gets the zero value of T, and the slot is free for
-// a request to come. The requests of Do and WaitAcquire carry the zero value
-// as well. admit runs under the lock that also covers the grant, so the slot
-// goes to the request that admit accepted, and admit must not call methods
-// of s.
-func (s *Tagged[T]) AddSlot(admit func(tag T) bool) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for {
-		req := s.nextWaiterLocked()
-		if req == nil {
-			var none T
-			if !admit(none) {
-				return false
-			}
-			s.addSlotLocked()
-			return true
-		}
-		if !admit(req.tag) {
-			return false
-		}
-		heap.Pop(&s.pq)
-		if req.state.CompareAndSwap(stateWaiting, stateAcquired) {
-			s.queued.set(s.queued.n-1, time.Now())
-			s.addSlotLocked()
-			req.ready <- s.takeFreeTIDLocked(req.tag)
-			return true
-		}
-	}
+// Admission is the answer of an Admitter for a waiting request.
+type Admission struct{ name string }
+
+var (
+	// Refuse adds no slot. It is the zero value of Admission.
+	Refuse = Admission{}
+	// Admit gives the added slot to the request.
+	Admit = Admission{"admit"}
+	// PassOver leaves the request in the queue, and asks about the request
+	// after it.
+	PassOver = Admission{"pass over"}
+)
+
+// Admitter chooses the request that gets the slot that AddSlot adds.
+// AddSlot calls its methods under the lock that also covers the grant, so
+// they must not call methods of the semaphore.
+type Admitter[T any] interface {
+	// Waiting returns the admission of the waiting request with tag, at
+	// rank.
+	Waiting(tag T, rank Rank) Admission
+	// Granted is called once the request with tag, at rank, that Waiting
+	// admitted got the slot.
+	Granted(tag T, rank Rank)
+	// FreeSlot reports whether to add a slot while no request waits. The
+	// slot is then free for a request to come.
+	FreeSlot() bool
 }
 
-// nextWaiterLocked returns the waiting request that gets a slot next, and
-// nil while no request waits. It removes the canceled requests in front of
-// that request from the queue. s.mu must be held.
-func (s *Tagged[T]) nextWaiterLocked() *request[T] {
-	for s.pq.Len() > 0 {
-		if req := s.pq[0]; req.state.Load() == stateWaiting {
-			return req
+// AddSlot adds one slot when admitter admits a request for it, or while no
+// request waits, when admitter.FreeSlot accepts a free slot. It reports
+// whether it added one. admitter.Waiting gets the waiting requests in rank
+// order, and the first request that it admits gets the added slot. A
+// request that it passes over is still in the queue. When it returns Refuse
+// for a request, or PassOver for every waiting request, no slot is added.
+// The requests of Do and WaitAcquire carry the zero value of T.
+func (s *Tagged[T]) AddSlot(admitter Admitter[T]) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	passedOver := false
+	for req := range s.waitingLocked() {
+		switch admitter.Waiting(req.tag, req.rank) {
+		case Refuse:
+			return false
+		case PassOver:
+			passedOver = true
+		case Admit:
+			// A request that stopped waiting after it was visited is
+			// removed by the waitAcquire call that queued it, and the
+			// next request is asked.
+			if req.state.CompareAndSwap(stateWaiting, stateAcquired) {
+				heap.Remove(&s.pq, req.index)
+				s.queued.set(s.queued.n-1, time.Now())
+				s.addSlotLocked()
+				req.ready <- s.takeFreeTIDLocked(req.tag)
+				admitter.Granted(req.tag, req.rank)
+				return true
+			}
 		}
-		heap.Pop(&s.pq)
 	}
-	return nil
+	if passedOver || !admitter.FreeSlot() {
+		return false
+	}
+	s.addSlotLocked()
+	return true
 }
 
 // addSlotLocked raises the capacity to one slot above the slots in use, or
