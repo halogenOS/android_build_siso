@@ -160,10 +160,12 @@ func (r *inputReadAhead) stop() {
 // do runs f under sema with weight for the step of ticket with the inputs
 // below execRoot, and reads those input files into the page cache while the
 // step waits for a slot. The request for the slot is tagged with ticket.
-// With a nil r, it only runs f under sema.
-func (r *inputReadAhead) do(ctx context.Context, sema *slotSemaphore, ticket *slotTicket, weight int, execRoot string, inputs []string, f func(ctx context.Context) error) error {
+// When the step has to wait, it calls waiting with the request, as
+// semaphore.Tagged.DoReportingWaiter describes. With a nil r, it only runs
+// f under sema.
+func (r *inputReadAhead) do(ctx context.Context, sema *slotSemaphore, ticket *slotTicket, waiting func(semaphore.Waiter), weight int, execRoot string, inputs []string, f func(ctx context.Context) error) error {
 	if r == nil {
-		return sema.DoReportingWaiter(ctx, weight, ticket, func(semaphore.Waiter) {}, f)
+		return sema.DoReportingWaiter(ctx, weight, ticket, waiting, f)
 	}
 	var t *readAheadTicket
 	defer func() {
@@ -172,6 +174,10 @@ func (r *inputReadAhead) do(ctx context.Context, sema *slotSemaphore, ticket *sl
 		}
 	}()
 	return sema.DoReportingWaiter(ctx, weight, ticket, func(waiter semaphore.Waiter) {
+		// waiting may wait while the sizer sizes the slots, which can give
+		// the step a slot. A step that got one is not read ahead, so
+		// waiting runs first.
+		waiting(waiter)
 		t = r.queue(sema, waiter, execRoot, inputs)
 	}, func(ctx context.Context) error {
 		if t != nil {
