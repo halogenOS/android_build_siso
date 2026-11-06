@@ -637,16 +637,14 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 			}
 			validationQueue, err = scheduleTarget(ctx, sched, graph, in, next, inIgnore, validationQueue)
 			if err != nil {
-				var cycleErr DependencyCycleError
-				if errors.As(err, &cycleErr) {
+				if cycleErr, ok := errors.AsType[DependencyCycleError](err); ok {
 					if len(cycleErr.Targets) <= 1 || cycleErr.Targets[0] != cycleErr.Targets[len(cycleErr.Targets)-1] {
 						cur := sched.path.MaybeToWD(ctx, targetPath(ctx, graph, in))
 						cycleErr.Targets = append(cycleErr.Targets, cur)
 					}
 					return validationQueue, cycleErr
 				}
-				var missingErr MissingSourceError
-				if errors.As(err, &missingErr) {
+				if missingErr, ok := errors.AsType[MissingSourceError](err); ok {
 					cur := sched.path.MaybeToWD(ctx, targetPath(ctx, graph, in))
 					missingErr.Deps = append(missingErr.Deps, cur)
 					return validationQueue, missingErr
@@ -831,8 +829,7 @@ func (s *scheduler) finish(ctx context.Context, started time.Time) error {
 	defer s.plan.mu.Unlock()
 
 	// Propagate and accumulate weights in reverse topological order.
-	for i := len(s.plan.targetsSorted) - 1; i >= 0; i-- {
-		t := s.plan.targetsSorted[i]
+	for _, t := range slices.Backward(s.plan.targetsSorted) {
 		curTarget := &s.plan.targets[t]
 		if len(curTarget.waits) == 0 {
 			curTarget.criticalPathWeight = curTarget.weight

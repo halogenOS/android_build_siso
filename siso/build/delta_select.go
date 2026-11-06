@@ -73,7 +73,7 @@ func (d *deltaRun) finish(ctx context.Context, sched *scheduler, graph Graph) er
 	if err != nil {
 		return err
 	}
-	err = d.relocatePathFiles(ctx)
+	err = d.relocatePathFiles()
 	if err != nil {
 		return err
 	}

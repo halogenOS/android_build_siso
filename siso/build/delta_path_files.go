@@ -48,7 +48,7 @@ func (d *deltaRun) addPathFiles(ctx context.Context, graph Graph) error {
 		if !st.inDelta {
 			continue
 		}
-		for _, word := range strings.Fields(st.edge.StepDef.Binding(pathFilesBinding)) {
+		for word := range strings.FieldsSeq(st.edge.StepDef.Binding(pathFilesBinding)) {
 			fname := d.path.MaybeFromWD(ctx, filepath.Clean(word))
 			index, ok := indexes[fname]
 			if !ok {
@@ -82,7 +82,7 @@ func (d *deltaRun) addPathFile(fname string) error {
 // relocatePathFiles reads each path file of the base build and relocates
 // the paths in it that belong to the delta, as many at a time as
 // forEachStat allows. The files of the base build remain unchanged.
-func (d *deltaRun) relocatePathFiles(ctx context.Context) error {
+func (d *deltaRun) relocatePathFiles() error {
 	errs := make([]error, len(d.pathFiles))
 	forEachStat(len(d.pathFiles), func(i int) {
 		file := &d.pathFiles[i]

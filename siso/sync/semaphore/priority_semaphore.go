@@ -77,7 +77,6 @@ func (w Waiter) Waiting() bool {
 }
 
 // priorityQueue implements heap.Interface and holds requests.
-// For now, it's a placeholder.
 type priorityQueue[T any] []*request[T]
 
 func (pq priorityQueue[T]) Len() int { return len(pq) }
