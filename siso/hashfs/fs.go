@@ -812,8 +812,9 @@ func (hfs *HashFS) Symlink(ctx context.Context, root, target, linkpath string, m
 }
 
 // Copy copies a file from root/src to root/dst with mtime and cmdhash, edgehash.
-// if src is dir, returns error.
-func (hfs *HashFS) Copy(ctx context.Context, root, src, dst string, mtime time.Time, cmdhash, edgehash []byte) error {
+// if src is dir, returns error. A symlink is copied as a symlink.
+// addMode is added to the mode of a copied regular file.
+func (hfs *HashFS) Copy(ctx context.Context, root, src, dst string, addMode fs.FileMode, mtime time.Time, cmdhash, edgehash []byte) error {
 	if log.V(1) {
 		clog.Infof(ctx, "copy @%s %s to %s", root, src, dst)
 	}
@@ -858,13 +859,17 @@ func (hfs *HashFS) Copy(ctx context.Context, root, src, dst string, mtime time.T
 	if !e.isSymlink() {
 		hfs.digester.compute(ctx, srcfname, e)
 	}
+	mode := e.mode
+	if mode.IsRegular() {
+		mode |= addMode
+	}
 	lready := make(chan bool, 1)
 	lready <- true
 	newEnt := &entry{
 		lready:   lready,
 		size:     e.size,
 		mtime:    mtime,
-		mode:     e.mode,
+		mode:     mode,
 		cmdhash:  cmdhash,
 		edgehash: edgehash,
 		target:   e.target,

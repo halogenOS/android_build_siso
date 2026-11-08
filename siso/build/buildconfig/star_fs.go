@@ -22,6 +22,7 @@ import (
 //
 //	read(fname): reads a file.
 //	is_dir(fname): check if fname is a dir.
+//	is_symlink(fname): check if fname is a symlink.
 //	exists(fname): check if fname exists.
 //	size(fname): report size of fname's content.
 //	canonpath(fname): canonicalize path from working dir relative path.
@@ -34,15 +35,17 @@ func starFS(ctx context.Context, fs fs.FS, path *build.Path, fsc *fscache) starl
 	}
 	fsRead := starlark.NewBuiltin("read", starFSRead).BindReceiver(receiver)
 	fsIsDir := starlark.NewBuiltin("is_dir", starFSIsDir).BindReceiver(receiver)
+	fsIsSymlink := starlark.NewBuiltin("is_symlink", starFSIsSymlink).BindReceiver(receiver)
 	fsExists := starlark.NewBuiltin("exists", starFSExists).BindReceiver(receiver)
 	fsSize := starlark.NewBuiltin("size", starFSSize).BindReceiver(receiver)
 	fsCanonPath := starlark.NewBuiltin("canonpath", starFSCanonPath).BindReceiver(receiver)
 	return starlarkstruct.FromStringDict(starlark.String("fs"), map[string]starlark.Value{
-		"read":      fsRead,
-		"is_dir":    fsIsDir,
-		"exists":    fsExists,
-		"size":      fsSize,
-		"canonpath": fsCanonPath,
+		"read":       fsRead,
+		"is_dir":     fsIsDir,
+		"is_symlink": fsIsSymlink,
+		"exists":     fsExists,
+		"size":       fsSize,
+		"canonpath":  fsCanonPath,
 	})
 }
 
@@ -99,6 +102,24 @@ func starFSIsDir(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tu
 		return starlark.True, nil
 	}
 	return starlark.False, nil
+}
+
+// Starlark function `fs.is_symlink(fname)` to check fname is a symlink.
+func starFSIsSymlink(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	c, ok := fn.Receiver().(starFSReceiver)
+	if !ok {
+		return starlark.None, fmt.Errorf("unexpected receiver: %v", fn.Receiver())
+	}
+	var fname string
+	err := starlark.UnpackArgs("is_symlink", args, kwargs, "fname", &fname)
+	if err != nil {
+		return starlark.None, err
+	}
+	fi, err := fs.Lstat(c.fs, fname)
+	if err != nil {
+		return starlark.None, err
+	}
+	return starlark.Bool(fi.Mode().Type() == fs.ModeSymlink), nil
 }
 
 // Starlark function `fs.exists(fname)` to check fname exists.

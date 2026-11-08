@@ -1749,7 +1749,7 @@ func TestFlusTohHardlink(t *testing.T) {
 	now := time.Now()
 	cmdhash := []byte("cmdhash")
 	t.Logf("copy chrome/VERSION to out/siso/cronet/VERSION at %s", now)
-	err = hashFS.Copy(ctx, dir, "chrome/VERSION", "out/siso/cronet/VERSION", now, cmdhash, nil)
+	err = hashFS.Copy(ctx, dir, "chrome/VERSION", "out/siso/cronet/VERSION", 0, now, cmdhash, nil)
 	if err != nil {
 		t.Fatalf("hashFS.Copy(ctx, dir, %q, %q, now, cmdhash)=%v; want nil err", "chrome/VERSION", "out/siso/chronet/VERSION", err)
 	}

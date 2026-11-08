@@ -93,12 +93,14 @@ func (d *Dir) ReadDir(n int) ([]fs.DirEntry, error) {
 	return ents, nil
 }
 
-// FileSystem provides fs.{FS,ReadDirFS,ReadFileFS,StatFS,SubFS} interfaces.
+// FileSystem provides fs.{FS,ReadDirFS,ReadFileFS,ReadLinkFS,StatFS,SubFS} interfaces.
 type FileSystem struct {
 	hashFS *HashFS
 	ctx    context.Context
 	dir    string
 }
+
+var _ fs.ReadLinkFS = FileSystem{}
 
 // Open opens a file for name.
 func (fsys FileSystem) Open(name string) (fs.File, error) {

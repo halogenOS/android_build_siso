@@ -26,7 +26,7 @@ import (
 //
 //	fix(inputs, tool_inputs, outputs): fix the cmd.
 //	write(fname, content, is_executable): write a file.
-//	copy(src, dst, recursive): copy a file or a dir.
+//	copy(src, dst, recursive, ignore_missing_intermediates, is_executable): copy a file or a dir.
 //	symlink(target, linkpath): create a symlink.
 //	exit(exit_status, stdout, stderr): finish the cmd.
 func starCmdActions(ctx context.Context, cmd *execute.Cmd) starlark.Value {
@@ -207,7 +207,9 @@ func starActionsWrite(thread *starlark.Thread, fn *starlark.Builtin, args starla
 	return starlark.None, err
 }
 
-// Starlark function `actions.copy(src, dst, recursive)` to copy a file, or a dir, in hashfs.
+// Starlark function `actions.copy(src, dst, recursive, ignore_missing_intermediates, is_executable)`
+// to copy a file, or a dir, in hashfs. is_executable sets the executable bits of a copied regular
+// file, and does not apply to a recursive copy.
 func starActionsCopy(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	log.V(1).Infof("actions.copy args=%s kwargs=%s", args, kwargs)
 	c, ok := fn.Receiver().(starCmdValue)
@@ -215,11 +217,14 @@ func starActionsCopy(thread *starlark.Thread, fn *starlark.Builtin, args starlar
 		return starlark.None, fmt.Errorf("unexpected receiver: %v", fn.Receiver())
 	}
 	var src, dst string
-	var recursive bool
+	var recursive, isExecutable bool
 	ignoreMissingIntermediates := true // TODO: make it false by default.
-	err := starlark.UnpackArgs("copy", args, kwargs, "src", &src, "dst", &dst, "recursive?", &recursive, "ignore_missing_intermediates?", &ignoreMissingIntermediates)
+	err := starlark.UnpackArgs("copy", args, kwargs, "src", &src, "dst", &dst, "recursive?", &recursive, "ignore_missing_intermediates?", &ignoreMissingIntermediates, "is_executable?", &isExecutable)
 	if err != nil {
 		return starlark.None, err
+	}
+	if recursive && isExecutable {
+		return starlark.None, fmt.Errorf("could not copy %s to %s: is_executable does not apply to a recursive copy", src, dst)
 	}
 	if recursive {
 		// TODO: handler explicitly call ctx.actions.remove or so?
@@ -245,7 +250,11 @@ func starActionsCopy(thread *starlark.Thread, fn *starlark.Builtin, args starlar
 			err = c.cmd.HashFS.Flush(c.ctx, c.cmd.ExecRoot, files)
 		}
 	} else {
-		err = c.cmd.HashFS.Copy(c.ctx, c.cmd.ExecRoot, src, dst, time.Now(), c.cmd.CmdHash, c.cmd.EdgeHash)
+		var addMode fs.FileMode
+		if isExecutable {
+			addMode = 0111
+		}
+		err = c.cmd.HashFS.Copy(c.ctx, c.cmd.ExecRoot, src, dst, addMode, time.Now(), c.cmd.CmdHash, c.cmd.EdgeHash)
 	}
 	return starlark.None, err
 }
@@ -293,7 +302,7 @@ func actionsCopyRecursively(ctx context.Context, cmd *execute.Cmd, src, dst stri
 		}
 		return files, nil
 	}
-	err = cmd.HashFS.Copy(ctx, cmd.ExecRoot, src, dst, t, cmdhash, edgehash)
+	err = cmd.HashFS.Copy(ctx, cmd.ExecRoot, src, dst, 0, t, cmdhash, edgehash)
 	if ignoreMissingIntermediates && errors.Is(err, fs.ErrNotExist) {
 		clog.Warningf(ctx, "copy src not exists %s: %v", src, err)
 		// just ignores

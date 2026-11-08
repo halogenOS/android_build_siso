@@ -106,6 +106,8 @@ to register handlers and step configs.
       * `fname`: filename
     * `is_dir` check path is dir.
       * `fname`: filename
+    * `is_symlink` check path is symlink.
+      * `fname`: filename
     * `exists` check path exists.
       * `fname`: filename
     * `size` get file size.
@@ -323,6 +325,11 @@ All inputs should be ready to use (via `ctx.fs`).
       * `src`: src filename
       * `dst`: dst filename
       * `recursive`: recursive copy?
+      * `ignore_missing_intermediates`: in a recursive copy, skip a
+        missing file below `src`.
+      * `is_executable`: set the executable bits of the copied file when
+        it is a regular file. A symlink is copied as a symlink, with its
+        target left as it is. Not allowed with `recursive`.
     * `symlink`: create symlink
       * `target`: symlnk target
       * `linkpath`: symlink path.
