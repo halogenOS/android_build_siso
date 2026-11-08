@@ -58,7 +58,7 @@ func isExecutableMode(mode fs.FileMode) bool {
 }
 
 func isExecutable(fi fs.FileInfo, fname string, m map[string]bool) bool {
-	if fi.Mode()&0111 != 0 {
+	if isExecutableMode(fi.Mode()) {
 		return true
 	}
 	return m[fname]
@@ -1211,7 +1211,7 @@ func (hfs *HashFS) Entries(ctx context.Context, root string, inputs []string) ([
 			continue
 		}
 		data := digest.NewData(e.src, d)
-		isExecutable := e.mode&0111 != 0
+		isExecutable := isExecutableMode(e.mode)
 		target := e.target
 		if target != "" {
 			var tname string
@@ -1257,7 +1257,7 @@ func (hfs *HashFS) Entries(ctx context.Context, root string, inputs []string) ([
 				hfs.digester.compute(ctx, name, elink)
 				d := elink.digest()
 				data = digest.NewData(elink.src, d)
-				isExecutable = elink.mode&0111 != 0
+				isExecutable = isExecutableMode(elink.mode)
 			}
 		}
 		entries = append(entries, merkletree.Entry{
@@ -2907,7 +2907,7 @@ func (fi FileInfo) Sys() any {
 	return merkletree.Entry{
 		Name:         fi.Path(),
 		Data:         digest.NewData(fi.e.src, d),
-		IsExecutable: fi.e.mode&0111 != 0,
+		IsExecutable: isExecutableMode(fi.e.mode),
 		Target:       fi.e.target,
 	}
 }
