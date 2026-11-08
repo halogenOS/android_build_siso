@@ -52,6 +52,11 @@ var ForgetMissingsSemaphore = semaphore.New("fs-forget", runtimex.NumCPU()*2)
 // FlushSemaphore is a semaphore to control concurrent flushes.
 var FlushSemaphore = semaphore.New("fs-flush", runtimex.NumCPU()*8)
 
+// isExecutableMode returns whether mode has an executable bit set.
+func isExecutableMode(mode fs.FileMode) bool {
+	return mode&0111 != 0
+}
+
 func isExecutable(fi fs.FileInfo, fname string, m map[string]bool) bool {
 	if fi.Mode()&0111 != 0 {
 		return true
@@ -2143,8 +2148,8 @@ func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, timeou
 			clog.Warningf(ctx, "flush %s: %v", fname, err)
 			return err
 		}
-		if fi.Size() == d.SizeBytes && fi.ModTime().Equal(mtime) {
-			// TODO: check hash, mode?
+		if fi.Size() == d.SizeBytes && fi.ModTime().Equal(mtime) && isExecutableMode(fi.Mode()) == isExecutableMode(e.mode) {
+			// TODO: check hash?
 			clog.Infof(ctx, "flush %s: already exist", fname)
 			return nil
 		}
@@ -2166,13 +2171,18 @@ func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, timeou
 					if log.V(1) {
 						clog.Infof(ctx, "flush %s: already exist - hash match", fname)
 					}
-					if !fi.ModTime().Equal(mtime) {
+					err = setExecutable(ctx, osfs, fname, fi.Mode(), e.mode)
+					if err == nil && !fi.ModTime().Equal(mtime) {
 						err = osfs.Chtimes(ctx, fname, time.Time{}, mtime)
 					}
 					return err
 				}
 			}
 			clog.Warningf(ctx, "flush %s: exists but mismatch size:%d!=%d mtime:%s!=%s d:%v!=%v", fname, fi.Size(), d.SizeBytes, fi.ModTime(), mtime, fileDigest, d)
+		}
+		if removeReason == "" && isExecutableMode(fi.Mode()) != isExecutableMode(e.mode) {
+			// Writing to an existing file does not change its mode.
+			removeReason = fmt.Sprintf("mode %s in place of %s", fi.Mode(), e.mode)
 		}
 		if removeReason == "" && fi.Mode()&0200 == 0 {
 			// need to be writable. otherwise os.WriteFile fails with permission denied.
@@ -2191,7 +2201,7 @@ func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, timeou
 			clog.Infof(ctx, "flush %s: remove %s: %v", fname, removeReason, err)
 		}
 		clog.Infof(ctx, "flush %s: empty file", fname)
-		err := osfs.WriteFile(ctx, fname, nil, 0644)
+		err := osfs.WriteFile(ctx, fname, nil, e.mode)
 		if err != nil {
 			return err
 		}
@@ -2273,6 +2283,15 @@ func (e *entry) flush(ctx context.Context, fname string, osfs *osfs.OSFS, timeou
 		return err
 	}
 	return nil
+}
+
+// setExecutable sets the mode of the file fname to mode when its mode on
+// disk, onDisk, differs from mode in whether the file is executable.
+func setExecutable(ctx context.Context, osfs *osfs.OSFS, fname string, onDisk, mode fs.FileMode) error {
+	if isExecutableMode(onDisk) == isExecutableMode(mode) {
+		return nil
+	}
+	return osfs.Chmod(ctx, fname, mode)
 }
 
 // directory is per-directory entry map to reduce mutex contention.
