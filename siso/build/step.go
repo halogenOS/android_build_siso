@@ -7,6 +7,7 @@ package build
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"iter"
@@ -29,6 +30,19 @@ import (
 // name it. It names the step from one build to the next.
 type StepOutput string
 
+// CommandDigest identifies the command of a step apart from the files that
+// the step reads and writes. Steps with one CommandDigest run the same
+// programs the same way on different files, so the memory that one of them
+// used estimates the others.
+type CommandDigest [16]byte
+
+// DigestCommand returns the CommandDigest of command, the command of a step
+// with its files removed.
+func DigestCommand(command string) CommandDigest {
+	sum := sha256.Sum256([]byte(command))
+	return CommandDigest(sum[:len(CommandDigest{})])
+}
+
 // StepDef is a build step definition.
 // unless specified, path is execroot relative.
 type StepDef interface {
@@ -46,6 +60,10 @@ type StepDef interface {
 
 	// ActionName returns action name of the step.
 	ActionName() string
+
+	// CommandDigest returns the digest of the command of the step without
+	// its files.
+	CommandDigest() CommandDigest
 
 	// Args returns command line arguments of the step.
 	Args(context.Context) []string

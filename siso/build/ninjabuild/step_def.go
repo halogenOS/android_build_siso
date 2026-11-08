@@ -204,6 +204,12 @@ func (s *StepDef) ActionName() string {
 	return s.edge.RuleName()
 }
 
+// CommandDigest returns the digest of the command of the step without
+// its files.
+func (s *StepDef) CommandDigest() build.CommandDigest {
+	return s.globals.commandDigests.of(s.edge)
+}
+
 // Args returns command line arguments of the step.
 func (s *StepDef) Args(ctx context.Context) []string {
 	return s.args(ctx, s.edge.Binding("command"))

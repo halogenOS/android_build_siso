@@ -66,9 +66,10 @@ type Graph interface {
 	// TargetPath returns exec-root relative path of target.
 	TargetPath(context.Context, Target) (string, error)
 
-	// StepRule returns the Ninja rule of the step in the graph that
-	// writes output, and false when no step in the graph writes it.
-	StepRule(output StepOutput) (string, bool)
+	// StepCommandDigest returns the digest of the command of the step in
+	// the graph that writes output, as StepDef.CommandDigest returns it,
+	// and false when no step in the graph writes it.
+	StepCommandDigest(output StepOutput) (CommandDigest, bool)
 
 	// Edge creates new Edge for the target.
 	// if err is ErrTargetIsSource, target is source and no step to

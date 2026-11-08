@@ -31,8 +31,9 @@ import (
 // that memory reached a cgroup limit, it limits the slots of each semaphore
 // to the waiting steps that fit in the free memory, in rank order, by the
 // memory that each step used when it last ran, or else that earlier steps
-// running the same Ninja rule used. A step that does not fit is passed over,
-// and the memory that becomes free is held for it, as memoryHold describes.
+// running the same command on other files used. A step that does not fit
+// is passed over, and the memory that becomes free is held for it, as
+// memoryHold describes.
 // It also sizes the slots again when a step begins to wait while the slots
 // are below count, as stepQueued describes. The peaks of the steps are
 // saved in a file read by the next build.
@@ -429,7 +430,7 @@ func slotsForCPU(now slotMeasurement) int {
 }
 
 // followMemory sets the capacities of the semaphores to count, or lower
-// where fewer steps fit in the free memory. While no rule has an estimate,
+// where fewer steps fit in the free memory. While no command has an estimate,
 // and where steps cannot run in separate cgroups, no capacity grows above
 // the start count. After a failed memory reading, the capacities stay at
 // the slots in use, and after a second failure in a row, they grow up to
@@ -480,7 +481,7 @@ func (s *localSlotSizer) logHoldChange(ctx context.Context, before *heldStep) {
 }
 
 // addSlotsForMemory adds the slots for the steps that fit in the free memory
-// read in now, and returns the budget left and true. While no rule has an
+// read in now, and returns the budget left and true. While no command has an
 // estimate, and where steps cannot run in separate cgroups, which leaves now
 // nil, it adds slots up to the start count and returns false.
 func (s *localSlotSizer) addSlotsForMemory(r *resizing, now *memoryUse) (memoryBudget, bool) {
@@ -505,7 +506,7 @@ func (s *localSlotSizer) memoryReadFailed(ctx context.Context, err error) {
 }
 
 // budget returns the free memory left for the steps that get a slot next,
-// and false while no rule has an estimate. held are the tickets for the
+// and false while no command has an estimate. held are the tickets for the
 // steps that got the slots in use. The memory that the running steps may
 // still take is subtracted from the free memory. Each step that got a slot
 // and did not start yet is subtracted at the estimate set for it.

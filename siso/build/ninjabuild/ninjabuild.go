@@ -49,6 +49,8 @@ type globals struct {
 	// node id -> string
 	targetPaths []string
 
+	commandDigests *commandDigests
+
 	// deps is where steps read their recorded deps: depsLog, or the
 	// deps log of the base build in a delta build. relocatedDeps is
 	// where the relocated steps of a delta build read theirs: depsLog.
@@ -221,6 +223,7 @@ func NewGraph(ctx context.Context, fname string, nstate *ninjautil.State, config
 			buildConfig:    config,
 			stepConfig:     stepConfig,
 			targetPaths:    make([]string, nstate.NumNodes()),
+			commandDigests: newCommandDigests(),
 			deps:           newDepsSource(depsLog),
 			relocatedDeps:  newDepsSource(depsLog),
 			edgeRules:      make([]edgeRuleHolder, nstate.NumNodes()),
@@ -304,6 +307,7 @@ func (g *Graph) reset(ctx context.Context) {
 	g.visited = make(map[*ninjautil.Edge]*build.Edge)
 	g.globals.depsLog.Reset()
 	g.globals.targetPaths = make([]string, g.globals.nstate.NumNodes())
+	g.globals.commandDigests = newCommandDigests()
 	g.globals.deps = newDepsSource(g.globals.deps.log)
 	g.globals.relocatedDeps = newDepsSource(g.globals.depsLog)
 	g.globals.edgeRules = make([]edgeRuleHolder, g.globals.nstate.NumNodes())
@@ -518,18 +522,18 @@ func (g *Graph) TargetPath(ctx context.Context, target build.Target) (string, er
 	return g.globals.targetPath(node), nil
 }
 
-// StepRule returns the Ninja rule of the step in the graph that writes
-// output, and false when no step in the graph writes it.
-func (g *Graph) StepRule(output build.StepOutput) (string, bool) {
+// StepCommandDigest returns the digest of the command of the step in the
+// graph that writes output, and false when no step in the graph writes it.
+func (g *Graph) StepCommandDigest(output build.StepOutput) (build.CommandDigest, bool) {
 	n, ok := g.globals.nstate.LookupNodeByPath(string(output))
 	if !ok {
-		return "", false
+		return build.CommandDigest{}, false
 	}
 	edge, ok := n.InEdge()
 	if !ok {
-		return "", false
+		return build.CommandDigest{}, false
 	}
-	return edge.RuleName(), true
+	return g.globals.commandDigests.of(edge), true
 }
 
 func (g *globals) targetPath(node *ninjautil.Node) string {

@@ -13,16 +13,16 @@ import (
 
 // stepEstimates estimates the memory that local steps need. The estimate of
 // a step is the most memory that the step used when it last ran, in this
-// build or in an earlier one. A step without one gets the estimate of the
-// Ninja rule it runs: the most memory that a step of the rule used, in this
-// build or when it last ran before. A step of a rule without an estimate
-// gets the largest estimate of any rule.
+// build or in an earlier one. A step without one gets the estimate of its
+// command: the most memory that a step running the same command on other
+// files used, in this build or when it last ran before. A step of a command
+// without an estimate gets the largest estimate of any command.
 type stepEstimates struct {
 	// peaks are the most memory that each step used when it last ran, by
 	// the first output each step writes.
-	peaks  map[StepOutput]machineresources.Bytes
-	byRule map[ninjaRule]machineresources.Bytes
-	// largest is the largest estimate of any rule.
+	peaks     map[StepOutput]machineresources.Bytes
+	byCommand map[CommandDigest]machineresources.Bytes
+	// largest is the largest estimate of any command.
 	largest machineresources.Bytes
 	// smallest is the smallest peak set so far, a lower bound of every
 	// estimate. It is only ever lowered, and it is the largest value of
@@ -30,13 +30,10 @@ type stepEstimates struct {
 	smallest machineresources.Bytes
 }
 
-// ninjaRule is the name of a Ninja rule.
-type ninjaRule string
-
 // slotStep identifies a step that runs locally, for the estimates.
 type slotStep struct {
-	output StepOutput
-	rule   ninjaRule
+	output  StepOutput
+	command CommandDigest
 }
 
 // recordedPeak is the most memory that a step used when it last ran in an
@@ -177,9 +174,9 @@ func (b *memoryBudget) take(ticket *slotTicket, place slotPlace) {
 	b.left -= e
 }
 
-// takeComing subtracts the estimate for a step still to come, and reports
+// takeComing subtracts the estimate for a step still to come, and returns
 // whether it fits. The step counts at the largest estimate, as it may run
-// any rule.
+// any command.
 func (b *memoryBudget) takeComing() bool {
 	e := b.estimates.largest
 	limited := b.hold.limitsComing()
@@ -269,26 +266,26 @@ func (h *memoryHold) endAbove(ceiling machineresources.Bytes, estimates *stepEst
 
 // newStepEstimates returns the estimates that start from the peaks that
 // steps used when they last ran in earlier builds. The estimate of each
-// rule starts at the largest peak of the steps that run it.
+// command starts at the largest peak of the steps that run it.
 func newStepEstimates(recorded []recordedPeak) stepEstimates {
 	e := stepEstimates{
-		peaks:    make(map[StepOutput]machineresources.Bytes),
-		byRule:   make(map[ninjaRule]machineresources.Bytes),
-		smallest: math.MaxUint64,
+		peaks:     make(map[StepOutput]machineresources.Bytes),
+		byCommand: make(map[CommandDigest]machineresources.Bytes),
+		smallest:  math.MaxUint64,
 	}
 	for _, r := range recorded {
 		e.peaks[r.step.output] = r.peak
-		e.raiseRule(r.step.rule, r.peak)
+		e.raiseCommand(r.step.command, r.peak)
 	}
 	return e
 }
 
-// raiseRule raises the estimate of rule to peak. Every peak set passes
-// here, so it also lowers the smallest peak.
-func (e *stepEstimates) raiseRule(rule ninjaRule, peak machineresources.Bytes) {
+// raiseCommand raises the estimate of command to peak. Every peak set
+// passes here, so it also lowers the smallest peak.
+func (e *stepEstimates) raiseCommand(command CommandDigest, peak machineresources.Bytes) {
 	e.smallest = min(e.smallest, peak)
-	if peak > e.byRule[rule] {
-		e.byRule[rule] = peak
+	if peak > e.byCommand[command] {
+		e.byCommand[command] = peak
 		e.largest = max(e.largest, peak)
 	}
 }
@@ -298,8 +295,8 @@ func (e *stepEstimates) estimate(step slotStep) machineresources.Bytes {
 	if p, ok := e.peaks[step.output]; ok {
 		return p
 	}
-	if r, ok := e.byRule[step.rule]; ok {
-		return r
+	if c, ok := e.byCommand[step.command]; ok {
+		return c
 	}
 	return e.largest
 }
@@ -307,10 +304,10 @@ func (e *stepEstimates) estimate(step slotStep) machineresources.Bytes {
 // measured sets the most memory that step used in a run, and returns the
 // peak recorded for the step and true when it changed. The peak of a
 // completed run replaces the recorded peak. The peak of a run that did not
-// complete only raises the recorded peak and the estimate of the rule, as
+// complete only raises the recorded peak and the estimate of the command, as
 // the step may need more when it runs to the end.
 func (e *stepEstimates) measured(step slotStep, peak machineresources.Bytes, completed bool) (machineresources.Bytes, bool) {
-	e.raiseRule(step.rule, peak)
+	e.raiseCommand(step.command, peak)
 	recorded, ok := e.peaks[step.output]
 	unchanged := peak == recorded
 	if !completed {
@@ -323,38 +320,39 @@ func (e *stepEstimates) measured(step slotStep, peak machineresources.Bytes, com
 	return peak, true
 }
 
-// firstStepGate holds back the steps of a rule without an estimate until
-// the step of the rule that runs first finished, so many steps of a rule
-// that needs more memory than any rule before do not start at once.
+// firstStepGate delays the steps of a command without an estimate until
+// the step of the command that runs first finished, so many steps of a
+// command that needs more memory than any command before do not start at
+// once.
 type firstStepGate struct {
-	// firstSteps are closed when the step of a rule without an estimate
-	// that runs first finished, by rule.
-	firstSteps map[ninjaRule]chan struct{}
+	// firstSteps are closed when the step of a command without an estimate
+	// that runs first finished, by command.
+	firstSteps map[CommandDigest]chan struct{}
 }
 
 func newFirstStepGate() firstStepGate {
-	return firstStepGate{firstSteps: make(map[ninjaRule]chan struct{})}
+	return firstStepGate{firstSteps: make(map[CommandDigest]chan struct{})}
 }
 
 // await returns a channel to wait on before step may wait for a slot, and
-// nil when it may wait for a slot now. When the rule that step runs has no
-// estimate and step gets nil, it is the first step of that rule to run, for
-// which await returns true. That step must call done once it finished.
+// nil when it may wait for a slot now. When the command of step has no
+// estimate and step gets nil, it is the first step of that command to run,
+// for which await returns true. That step must call done once it finished.
 func (g *firstStepGate) await(step slotStep, estimates *stepEstimates) (<-chan struct{}, bool) {
-	if _, ok := estimates.byRule[step.rule]; ok {
+	if _, ok := estimates.byCommand[step.command]; ok {
 		return nil, false
 	}
-	if done, ok := g.firstSteps[step.rule]; ok {
+	if done, ok := g.firstSteps[step.command]; ok {
 		return done, false
 	}
-	g.firstSteps[step.rule] = make(chan struct{})
+	g.firstSteps[step.command] = make(chan struct{})
 	return nil, true
 }
 
-// done lets the steps of rule that wait for the first step of rule go on.
-func (g *firstStepGate) done(rule ninjaRule) {
-	if done, ok := g.firstSteps[rule]; ok {
+// done closes the channel that the steps of command wait on.
+func (g *firstStepGate) done(command CommandDigest) {
+	if done, ok := g.firstSteps[command]; ok {
 		close(done)
-		delete(g.firstSteps, rule)
+		delete(g.firstSteps, command)
 	}
 }

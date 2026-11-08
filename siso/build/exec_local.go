@@ -98,7 +98,7 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 	var ticket *slotTicket
 	waiting := func(semaphore.Waiter) {}
 	if b.localSlotSizer != nil {
-		ticket = b.localSlotSizer.newTicket(slotStep{output: step.def.FirstOutput(), rule: ninjaRule(step.def.ActionName())})
+		ticket = b.localSlotSizer.newTicket(slotStep{output: step.def.FirstOutput(), command: step.def.CommandDigest()})
 		waiting = func(w semaphore.Waiter) { b.localSlotSizer.stepQueued(sema, w) }
 		defer ticket.leave(ctx)
 		if err := ticket.awaitEstimate(ctx); err != nil {

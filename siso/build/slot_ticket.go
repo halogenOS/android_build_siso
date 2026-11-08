@@ -28,8 +28,8 @@ type slotTicket struct {
 	step  slotStep
 	// running is set from the start of the step until release.
 	running *runningStep
-	// first is whether the step is the first of the rule it runs to start,
-	// as that rule has no estimate.
+	// first is whether the step is the first of its command to start, as
+	// that command has no estimate.
 	first bool
 }
 
@@ -53,8 +53,8 @@ func (s *localSlotSizer) newTicket(step slotStep) *slotTicket {
 }
 
 // awaitEstimate waits until the step may wait for a slot: at once when the
-// rule that the step runs has an estimate, or when steps run without
-// separate cgroups, and otherwise once the step of the rule that runs first
+// command of the step has an estimate, or when steps run without separate
+// cgroups, and otherwise once the step of the command that runs first
 // finished.
 func (t *slotTicket) awaitEstimate(ctx context.Context) error {
 	s := t.sizer
@@ -143,7 +143,7 @@ func (t *slotTicket) release(peak machineresources.Bytes, measured, completed bo
 		recorded, changed = s.estimates.measured(t.step, peak, completed)
 	}
 	if t.first {
-		s.gate.done(t.step.rule)
+		s.gate.done(t.step.command)
 		t.first = false
 	}
 	return recorded, changed
@@ -173,7 +173,7 @@ func (t *slotTicket) leave(ctx context.Context) {
 	defer s.mu.Unlock()
 	t.endHold(ctx)
 	if t.first {
-		s.gate.done(t.step.rule)
+		s.gate.done(t.step.command)
 		t.first = false
 	}
 }

@@ -70,8 +70,8 @@ func NewStepPeaks(file string) *StepPeaks {
 	return &StepPeaks{file: file}
 }
 
-// recordedIn returns the peaks saved for the steps of graph, with the Ninja
-// rule that graph gives each step.
+// recordedIn returns the peaks saved for the steps of graph, with the
+// digest of the command that graph gives each step.
 func (p *StepPeaks) recordedIn(ctx context.Context, graph Graph) []recordedPeak {
 	if p == nil {
 		return nil
@@ -83,12 +83,12 @@ func (p *StepPeaks) recordedIn(ctx context.Context, graph Graph) []recordedPeak 
 	}
 	var recorded []recordedPeak
 	for output, peak := range p.peaks {
-		rule, ok := graph.StepRule(output)
+		command, ok := graph.StepCommandDigest(output)
 		if !ok {
 			continue
 		}
 		p.found[output] = struct{}{}
-		recorded = append(recorded, recordedPeak{step: slotStep{output: output, rule: ninjaRule(rule)}, peak: peak})
+		recorded = append(recorded, recordedPeak{step: slotStep{output: output, command: command}, peak: peak})
 	}
 	return recorded
 }
