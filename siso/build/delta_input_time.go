@@ -6,6 +6,7 @@ package build
 import (
 	"context"
 	"fmt"
+	"iter"
 	"strings"
 	"time"
 
@@ -103,5 +104,17 @@ func (d *deltaRun) newestInputOf(ctx context.Context, def StepDef) inputState {
 	if err != nil {
 		return inputState{err: err}
 	}
-	return newestInput(ctx, reads, d.writtenByDelta, d.base.loadTargetState)
+	return newestInput(ctx, d.notWrittenByDelta(reads), keepEveryInput, d.base.loadTargetState)
+}
+
+// notWrittenByDelta returns the files of fnames that no step in the delta
+// writes.
+func (d *deltaRun) notWrittenByDelta(fnames iter.Seq[string]) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for fname := range fnames {
+			if !d.writtenByDelta(fname) && !yield(fname) {
+				return
+			}
+		}
+	}
 }

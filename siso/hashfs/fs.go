@@ -90,8 +90,13 @@ type HashFS struct {
 	// nil is not set (last build failed).
 	// []string{} is set (last build succeeded without explicit target requested).
 	buildTargets []string
-	// targetsChanged is set when a finished build sets build targets
-	// that differ from those loaded with the state.
+	// preparedRun is the run that set buildTargets, when that run
+	// prepared a delta build, or nil.
+	preparedRun *PreparedRun
+	// runStarted is when this run created the HashFS.
+	runStarted time.Time
+	// targetsChanged is set when a finished build sets build targets,
+	// or a prepared run, that differ from those loaded with the state.
 	targetsChanged bool
 
 	// loaded if state is loaded.
@@ -147,9 +152,10 @@ func New(ctx context.Context, opt Option) (*HashFS, error) {
 		opt.DataSource = noDataSource{}
 	}
 	fsys := &HashFS{
-		opt:       opt,
-		directory: &directory{isRoot: true},
-		OS:        osfs.New(ctx, "fs", opt.OSFSOption),
+		opt:        opt,
+		runStarted: time.Now(),
+		directory:  &directory{isRoot: true},
+		OS:         osfs.New(ctx, "fs", opt.OSFSOption),
 
 		digester: digester{
 			quitEarly: opt.DeferDigest,
@@ -189,7 +195,7 @@ func New(ctx context.Context, opt Option) (*HashFS, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to load base fs state %s: %w", opt.BaseStateFile, err)
 			}
-			fsys.base = newBaseState(base)
+			fsys.base = newBaseState(base, opt.Delta)
 			setState = mergeBaseState(fstate, base, opt.OutputDir)
 		}
 		fsys.stateSaved = make(chan struct{})
@@ -271,17 +277,36 @@ func (hfs *HashFS) SetExecutables(ctx context.Context, m map[string]bool) {
 	}
 }
 
-// SetBuildTargets sets build targets.
+// SetBuildTargets sets build targets, and this run as the prepared run
+// when it prepared a delta build (Option.PreparedDelta).
 func (hfs *HashFS) SetBuildTargets(ctx context.Context, buildTargets []string, success bool) {
 	if !success {
 		hfs.buildTargets = nil
+		hfs.preparedRun = nil
 		clog.Infof(ctx, "set no build targets")
 		return
 	}
-	hfs.targetsChanged = hfs.buildTargets == nil || !slices.Equal(hfs.buildTargets, buildTargets)
+	run := hfs.finishPreparedRun()
+	// A prepared run differs from the loaded one, as each run starts at
+	// its own time.
+	hfs.targetsChanged = hfs.buildTargets == nil || !slices.Equal(hfs.buildTargets, buildTargets) || hfs.preparedRun != nil || run != nil
 	hfs.buildTargets = make([]string, len(buildTargets))
 	copy(hfs.buildTargets, buildTargets)
+	hfs.preparedRun = run
 	clog.Infof(ctx, "set build targets=%q", hfs.buildTargets)
+}
+
+// finishPreparedRun returns this run, finished now, as the run that
+// prepared Option.PreparedDelta, or nil when it prepares no delta build.
+func (hfs *HashFS) finishPreparedRun() *PreparedRun {
+	if hfs.opt.PreparedDelta == nil {
+		return nil
+	}
+	return &PreparedRun{
+		Start:  hfs.runStarted,
+		Finish: time.Now(),
+		Delta:  *hfs.opt.PreparedDelta,
+	}
 }
 
 // Close closes the HashFS.
@@ -305,9 +330,9 @@ func (hfs *HashFS) Close(ctx context.Context) (err error) {
 	unchanged := !hfs.targetsChanged && (hfs.clean.Load() || (hfs.opt.DeferDigest && hfs.journal.n == 0))
 	if unchanged || !hfs.loaded.Load() || len(hfs.taintedFiles) > 0 {
 		// don't update fs state when there are tainted files.
-		// - if state is clean and the build targets are the saved ones, state matches between memory and disk, so no need to save
+		// - if state is clean, and the build targets and the prepared run are the saved ones, state matches between memory and disk, so no need to save
 		// - if state is not loaded, memory state is incomplete, so should not save.
-		// - if defer digest, state is loaded, no updates (i.e. 0 journal entries) and the same build targets, no need to save.
+		// - if defer digest, state is loaded, no updates (i.e. 0 journal entries) and the same build targets and prepared run, no need to save.
 		// - if it uses tainted files, should not save.
 		clog.Warningf(ctx, "not save state clean=%t loaded=%t journal:%d tainted:%d", hfs.clean.Load(), hfs.loaded.Load(), hfs.journal.n, len(hfs.taintedFiles))
 		return nil

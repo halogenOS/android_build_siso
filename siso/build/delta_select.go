@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"go.chromium.org/build/siso/hashfs"
 )
@@ -365,15 +366,21 @@ func (s staleStep) describe() string {
 // checkBaseStep reports why def, a step outside the delta, is not current
 // in the base build, and false when it is current: the base build wrote
 // every file that def writes, with the command, the inputs, the outputs
-// and the sandboxing of def, and no input is newer than those files. It
-// records the state of the names that def writes for the steps that read
-// them.
+// and the sandboxing of def, and no input is newer than those files,
+// apart from the inputs that skipSourcesEditedInPreparedRun leaves out.
+// It records the state of the names that def writes for the steps that
+// read them.
 func (b *Builder) checkBaseStep(ctx context.Context, def StepDef) (staleStep, bool) {
 	manifest := newStepManifest(ctx, def)
-	in := inputMtime(ctx, b, def)
 	names, files := splitNames(def, manifest.outputs)
-	b.recordNames(ctx, names, in)
+	if len(names) > 0 {
+		// Steps in the delta read the names too, so the names get the
+		// time of every input.
+		b.recordNames(ctx, names, inputMtime(ctx, b, def))
+		return staleStep{}, false
+	}
 	output := b.path.MaybeToWD(ctx, manifest.outputs[0])
+	in := newestStepInput(ctx, b, def, b.skipSourcesEditedInPreparedRun(ctx, output))
 	stale := func(reason staleReason, file string) (staleStep, bool) {
 		return staleStep{output: output, reason: reason, file: b.path.MaybeToWD(ctx, file)}, true
 	}
@@ -405,6 +412,34 @@ func (b *Builder) checkBaseStep(ctx context.Context, def StepDef) (staleStep, bo
 		}
 	}
 	return staleStep{}, false
+}
+
+// skipSourcesEditedInPreparedRun returns the skip function for the
+// inputs of a step outside the delta, with output as its first output.
+// When the completed last run of the base build prepared this delta
+// build, it leaves out each source whose modification time lies within
+// that run, and writes a line for it into the explain file. That run
+// checked every step that the delta build needs, so it either ran the
+// step after the edit, or checked the step before the edit. In the second
+// case the delta build uses base outputs made from the file before the
+// edit, until the base build runs again. An input that a step generates
+// keeps its time, so an output that the run rebuilt still makes the steps
+// that read it stale. The run took its start and finish from the clock of
+// siso, and the file its modification time from the clock that stamped
+// it, so the check relies on both clocks agreeing.
+func (b *Builder) skipSourcesEditedInPreparedRun(ctx context.Context, output string) skipFunc {
+	run, ok := b.hashFS.Base().PreparedRun()
+	if !ok {
+		return keepEveryInput
+	}
+	return func(in string, ts targetState) bool {
+		if !ts.source || !run.Covers(ts.mtime) {
+			return false
+		}
+		fmt.Fprintf(b.explainWriter, "%s: the input %s, modified at %s, is left out: the base build that prepared this delta build ran from %s to %s\n",
+			output, b.path.MaybeToWD(ctx, in), ts.mtime.Format(time.RFC3339Nano), run.Start.Format(time.RFC3339Nano), run.Finish.Format(time.RFC3339Nano))
+		return true
+	}
 }
 
 // commandChangeReason returns why the command of a step differs from the

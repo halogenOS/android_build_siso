@@ -133,6 +133,12 @@ type DeltaOptions struct {
 
 var _ DeltaMode = (*DeltaOptions)(nil)
 
+// DeltaBuild returns the delta build of targets that o configures, as the
+// state of the base build records the delta build that it prepared.
+func (o *DeltaOptions) DeltaBuild(targets []string) hashfs.DeltaBuild {
+	return hashfs.DeltaBuild{Targets: targets, Variables: o.variables.names}
+}
+
 // NewDeltaOptions returns the options of the delta build that config
 // describes. It fails when the delta build could not write its outputs
 // separately from the files of the base build, when the parent directory

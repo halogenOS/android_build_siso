@@ -59,11 +59,20 @@
       * A delta build (`-delta_base_dir`, `-delta_dir`) continues from the
         state of the build in the base dir, runs only the steps in the delta
         and writes their outputs into the delta dir. Every other step that the
-        targets need has to be current in the base build. When one is not, the
-        delta build fails before any step runs. It lists the first step of each
-        chain that the base build has to build, with the reason, and the steps
-        whose commands differ from the completed base build for a value that
-        is not a delta variable.
+        targets need has to be current in the base build. When the completed
+        last run of the base build prepared this delta build (`-delta_targets`
+        with the same targets and delta variables), a source file edited while
+        that run ran does not make a step stale, as the run either ran the
+        step after the edit or had checked it before. In the second case the
+        delta build uses base outputs made from the file before the edit,
+        until the base build runs again, and the explain file names the file.
+        The check compares the modification time of the file, set by the clock
+        that stamped it, with the start and the finish of the run, set by the
+        clock of siso, so it relies on both clocks agreeing. When one is not
+        current, the delta build fails before any step runs. It lists the
+        first step of each chain that the base build has to build, with the
+        reason, and the steps whose commands differ from the completed base
+        build for a value that is not a delta variable.
       * A step in the delta whose command moves a path above a file from the
         base build reads that file in the delta dir, and the delta build
         copies the file there for the run. Each `-delta_whole_dir_output`

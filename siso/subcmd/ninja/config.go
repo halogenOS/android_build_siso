@@ -458,7 +458,10 @@ func (c *Command) resolveDeltaMode(buildPath *build.Path) (build.DeltaMode, erro
 	// whether the build built the steps that the delta targets need.
 	c.fastNop = false
 	if c.deltaTargets != nil {
-		return build.NewDeltaPreparationOptions(*c.deltaTargets, *c.deltaVariables), nil
+		preparation := build.NewDeltaPreparationOptions(*c.deltaTargets, *c.deltaVariables)
+		prepared := preparation.DeltaBuild()
+		c.fsopt.PreparedDelta = &prepared
+		return preparation, nil
 	}
 	delta, err := c.initDelta(buildPath)
 	if err != nil {
@@ -515,6 +518,7 @@ func (c *Command) initDelta(buildPath *build.Path) (*build.DeltaOptions, error) 
 	}
 	c.fsopt.BaseStateFile = filepath.Join(c.deltaBaseDir, c.fsopt.StateFile)
 	c.fsopt.OutputDir = buildPath.AbsFromWD(filepath.Clean(c.deltaDir))
+	c.fsopt.Delta = delta.DeltaBuild(c.Flags.Args())
 	return delta, nil
 }
 

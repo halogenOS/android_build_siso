@@ -240,8 +240,11 @@ func (x *Entry) GetLocal() bool {
 }
 
 type BuildTargets struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Targets       []string               `protobuf:"bytes,1,rep,name=targets,proto3" json:"targets,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Targets []string               `protobuf:"bytes,1,rep,name=targets,proto3" json:"targets,omitempty"`
+	// run is the run that set the targets, when that run prepared a delta
+	// build.
+	Run           *RunSpan `protobuf:"bytes,2,opt,name=run,proto3" json:"run,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -279,6 +282,13 @@ func (*BuildTargets) Descriptor() ([]byte, []int) {
 func (x *BuildTargets) GetTargets() []string {
 	if x != nil {
 		return x.Targets
+	}
+	return nil
+}
+
+func (x *BuildTargets) GetRun() *RunSpan {
+	if x != nil {
+		return x.Run
 	}
 	return nil
 }
@@ -367,6 +377,76 @@ func (x *State) GetMissingDigests() []string {
 	return nil
 }
 
+// RunSpan is when a run that prepared a delta build started and finished,
+// and the targets and the variables of the delta build that it prepared.
+type RunSpan struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	StartTime      int64                  `protobuf:"varint,1,opt,name=start_time,json=startTime,proto3" json:"start_time,omitempty"`    // unix nano sec.
+	FinishTime     int64                  `protobuf:"varint,2,opt,name=finish_time,json=finishTime,proto3" json:"finish_time,omitempty"` // unix nano sec.
+	DeltaTargets   []string               `protobuf:"bytes,3,rep,name=delta_targets,json=deltaTargets,proto3" json:"delta_targets,omitempty"`
+	DeltaVariables []string               `protobuf:"bytes,4,rep,name=delta_variables,json=deltaVariables,proto3" json:"delta_variables,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *RunSpan) Reset() {
+	*x = RunSpan{}
+	mi := &file_state_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RunSpan) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RunSpan) ProtoMessage() {}
+
+func (x *RunSpan) ProtoReflect() protoreflect.Message {
+	mi := &file_state_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RunSpan.ProtoReflect.Descriptor instead.
+func (*RunSpan) Descriptor() ([]byte, []int) {
+	return file_state_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *RunSpan) GetStartTime() int64 {
+	if x != nil {
+		return x.StartTime
+	}
+	return 0
+}
+
+func (x *RunSpan) GetFinishTime() int64 {
+	if x != nil {
+		return x.FinishTime
+	}
+	return 0
+}
+
+func (x *RunSpan) GetDeltaTargets() []string {
+	if x != nil {
+		return x.DeltaTargets
+	}
+	return nil
+}
+
+func (x *RunSpan) GetDeltaVariables() []string {
+	if x != nil {
+		return x.DeltaVariables
+	}
+	return nil
+}
+
 var File_state_proto protoreflect.FileDescriptor
 
 const file_state_proto_rawDesc = "" +
@@ -389,15 +469,23 @@ const file_state_proto_rawDesc = "" +
 	"\x06action\x18\a \x01(\v2\x13.siso.hashfs.DigestR\x06action\x12!\n" +
 	"\fupdated_time\x18\b \x01(\x03R\vupdatedTime\x12\x14\n" +
 	"\x05local\x18\n" +
-	" \x01(\bR\x05local\"(\n" +
+	" \x01(\bR\x05local\"P\n" +
 	"\fBuildTargets\x12\x18\n" +
-	"\atargets\x18\x01 \x03(\tR\atargets\"\xea\x01\n" +
+	"\atargets\x18\x01 \x03(\tR\atargets\x12&\n" +
+	"\x03run\x18\x02 \x01(\v2\x14.siso.hashfs.RunSpanR\x03run\"\xea\x01\n" +
 	"\x05State\x12,\n" +
 	"\aentries\x18\x01 \x03(\v2\x12.siso.hashfs.EntryR\aentries\x12!\n" +
 	"\flast_checked\x18\x02 \x01(\tR\vlastChecked\x12>\n" +
 	"\rbuild_targets\x18\x03 \x01(\v2\x19.siso.hashfs.BuildTargetsR\fbuildTargets\x12'\n" +
 	"\x0fmissing_outputs\x18\x04 \x03(\tR\x0emissingOutputs\x12'\n" +
-	"\x0fmissing_digests\x18\x05 \x03(\tR\x0emissingDigestsB)Z'go.chromium.org/build/siso/hashfs/protob\x06proto3"
+	"\x0fmissing_digests\x18\x05 \x03(\tR\x0emissingDigests\"\x97\x01\n" +
+	"\aRunSpan\x12\x1d\n" +
+	"\n" +
+	"start_time\x18\x01 \x01(\x03R\tstartTime\x12\x1f\n" +
+	"\vfinish_time\x18\x02 \x01(\x03R\n" +
+	"finishTime\x12#\n" +
+	"\rdelta_targets\x18\x03 \x03(\tR\fdeltaTargets\x12'\n" +
+	"\x0fdelta_variables\x18\x04 \x03(\tR\x0edeltaVariablesB)Z'go.chromium.org/build/siso/hashfs/protob\x06proto3"
 
 var (
 	file_state_proto_rawDescOnce sync.Once
@@ -411,25 +499,27 @@ func file_state_proto_rawDescGZIP() []byte {
 	return file_state_proto_rawDescData
 }
 
-var file_state_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_state_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_state_proto_goTypes = []any{
 	(*FileID)(nil),       // 0: siso.hashfs.FileID
 	(*Digest)(nil),       // 1: siso.hashfs.Digest
 	(*Entry)(nil),        // 2: siso.hashfs.Entry
 	(*BuildTargets)(nil), // 3: siso.hashfs.BuildTargets
 	(*State)(nil),        // 4: siso.hashfs.State
+	(*RunSpan)(nil),      // 5: siso.hashfs.RunSpan
 }
 var file_state_proto_depIdxs = []int32{
 	0, // 0: siso.hashfs.Entry.id:type_name -> siso.hashfs.FileID
 	1, // 1: siso.hashfs.Entry.digest:type_name -> siso.hashfs.Digest
 	1, // 2: siso.hashfs.Entry.action:type_name -> siso.hashfs.Digest
-	2, // 3: siso.hashfs.State.entries:type_name -> siso.hashfs.Entry
-	3, // 4: siso.hashfs.State.build_targets:type_name -> siso.hashfs.BuildTargets
-	5, // [5:5] is the sub-list for method output_type
-	5, // [5:5] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	5, // 3: siso.hashfs.BuildTargets.run:type_name -> siso.hashfs.RunSpan
+	2, // 4: siso.hashfs.State.entries:type_name -> siso.hashfs.Entry
+	3, // 5: siso.hashfs.State.build_targets:type_name -> siso.hashfs.BuildTargets
+	6, // [6:6] is the sub-list for method output_type
+	6, // [6:6] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_state_proto_init() }
@@ -443,7 +533,7 @@ func file_state_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_state_proto_rawDesc), len(file_state_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

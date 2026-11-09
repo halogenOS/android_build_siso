@@ -23,6 +23,10 @@ type targetState struct {
 	dirtyErr error
 	mtime    time.Time
 	changed  bool
+	// source is set for a file whose state records no command, so no
+	// step generated it. The state of a name or of an output is no
+	// source.
+	source bool
 }
 
 // needToRun checks whether step needs to run or not.
@@ -324,6 +328,19 @@ func (s inputState) newer(other inputState) bool {
 
 // inputMtime returns the state of the inputs of stepDef.
 func inputMtime(ctx context.Context, b *Builder, stepDef StepDef) inputState {
+	return newestStepInput(ctx, b, stepDef, keepEveryInput)
+}
+
+// skipFunc reports whether to leave out in, an input of a step, from ts,
+// its state.
+type skipFunc func(in string, ts targetState) bool
+
+// keepEveryInput leaves out no input.
+func keepEveryInput(string, targetState) bool { return false }
+
+// newestStepInput returns the state of the inputs of stepDef, with the
+// newest of them that skip does not leave out.
+func newestStepInput(ctx context.Context, b *Builder, stepDef StepDef, skip skipFunc) inputState {
 	ins := stepDef.TriggerInputs(ctx)
 	depsIter, err := stepDef.DepInputs(ctx)
 	if err != nil {
@@ -333,22 +350,22 @@ func inputMtime(ctx context.Context, b *Builder, stepDef StepDef) inputState {
 	if err := b.hashFS.CheckStored(ctx, b.path.ExecRoot, inputs); err != nil {
 		return inputState{err: fmt.Errorf("failed to check the stored inputs: %w", err)}
 	}
-	return newestInput(ctx, inputs, func(string) bool { return false }, b.loadUnchangedInput)
+	return newestInput(ctx, inputs, skip, b.loadUnchangedInput)
 }
 
 // newestInput returns the state of ins, the inputs of a step, with the
 // newest of them that skip does not leave out, from the states that load
 // returns. It stops at the first input that load fails on, with its error.
-func newestInput(ctx context.Context, ins iter.Seq[string], skip func(in string) bool, load func(ctx context.Context, in string) (targetState, error)) inputState {
+func newestInput(ctx context.Context, ins iter.Seq[string], skip skipFunc, load func(ctx context.Context, in string) (targetState, error)) inputState {
 	var state inputState
 	for in := range ins {
-		if skip(in) {
-			continue
-		}
 		ts, err := load(ctx, in)
 		if err != nil {
 			state.err = err
 			return state
+		}
+		if skip(in, ts) {
+			continue
 		}
 		if input := (inputState{name: in, mtime: ts.mtime}); input.newer(state) {
 			state = input
@@ -386,7 +403,7 @@ func (b *Builder) loadTargetState(ctx context.Context, in string) (targetState, 
 		return ts, nil
 	}
 	var mtime time.Time
-	var changed bool
+	var changed, generated bool
 	fsys := b.hashFS.FileSystem(ctx, b.path.ExecRoot)
 	fi, err := fsys.Stat(in)
 	if log.V(1) {
@@ -405,6 +422,7 @@ func (b *Builder) loadTargetState(ctx context.Context, in string) (targetState, 
 			// android platform uses dangling
 			// symlink for output, so ignore
 			// Stat error.
+			generated = true
 			err = nil
 			break
 		}
@@ -418,6 +436,7 @@ func (b *Builder) loadTargetState(ctx context.Context, in string) (targetState, 
 	ts := targetState{
 		mtime:   mtime,
 		changed: changed,
+		source:  !generated,
 	}
 	b.targets.Store(in, ts)
 	return ts, nil

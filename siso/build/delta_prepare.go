@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"go.chromium.org/build/siso/hashfs"
 )
 
 // DeltaTargets are the targets of a later delta build: the listed targets,
@@ -50,6 +52,12 @@ func NewDeltaPreparationOptions(targets DeltaTargets, variables DeltaVariables) 
 		targets:   targets,
 		variables: variables,
 	}
+}
+
+// DeltaBuild returns the delta build that o prepares, as the state of the
+// build records it.
+func (o *DeltaPreparationOptions) DeltaBuild() hashfs.DeltaBuild {
+	return hashfs.DeltaBuild{Targets: o.targets.targets, Variables: o.variables.names}
 }
 
 // CheckWriteDir accepts every dir, as the build writes where a regular

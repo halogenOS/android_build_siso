@@ -38,6 +38,10 @@ message Entry {
 
 message BuildTargets {
   repeated string targets = 1;
+
+  // run is the run that set the targets, when that run prepared a delta
+  // build.
+  RunSpan run = 2;
 }
 
 message State {
@@ -58,4 +62,13 @@ message State {
 
   // files that are used as inputs, but digest is still unknown.
   repeated string missing_digests = 5;
+}
+
+// RunSpan is when a run that prepared a delta build started and finished,
+// and the targets and the variables of the delta build that it prepared.
+message RunSpan {
+  int64 start_time = 1;  // unix nano sec.
+  int64 finish_time = 2;  // unix nano sec.
+  repeated string delta_targets = 3;
+  repeated string delta_variables = 4;
 }

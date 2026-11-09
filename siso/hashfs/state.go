@@ -81,6 +81,15 @@ type Option struct {
 	// HashFS changes files on the disk while it sets the state.
 	// It is required with BaseStateFile.
 	OutputDir string
+	// Delta is the delta build that this build is, with BaseStateFile.
+	// BaseState offers the run of the base build only when that run
+	// prepared the same delta build.
+	Delta DeltaBuild
+
+	// PreparedDelta is the delta build that this build prepares
+	// (-delta_targets), or nil. A completed run records it in the state,
+	// with when the run started and finished.
+	PreparedDelta *DeltaBuild
 
 	MinFlushTimeout time.Duration // minimum timeout to flush operation (>= 10s)
 
@@ -267,22 +276,33 @@ func entryName(ent *pb.Entry) string {
 
 // BaseState describes the base build for HashFS to continue from: the
 // files recorded in the state of the base build and whether its last run
-// completed.
+// completed, and whether that run prepared the delta build.
 type BaseState struct {
 	// files are the sorted full paths of the files in the state.
 	files     []string
 	completed bool
+	// preparedRun is the completed last run when it prepared the delta
+	// build that continues from the base build, or nil.
+	preparedRun *PreparedRun
 }
 
-func newBaseState(state *pb.State) *BaseState {
+// newBaseState returns the base build of delta, a delta build, from
+// state, the state of the base build.
+func newBaseState(state *pb.State, delta DeltaBuild) *BaseState {
 	files := make([]string, len(state.Entries))
 	for i, ent := range state.Entries {
 		files[i] = ent.Name
 	}
 	slices.Sort(files)
+	run := preparedRunFromProto(state.GetBuildTargets().GetRun())
+	if run != nil && !run.Delta.equal(delta) {
+		// The run did not check every step that delta needs.
+		run = nil
+	}
 	return &BaseState{
-		files:     files,
-		completed: state.BuildTargets != nil,
+		files:       files,
+		completed:   state.BuildTargets != nil,
+		preparedRun: run,
 	}
 }
 
@@ -318,6 +338,16 @@ func (b *BaseState) RecordsFilesIn(dir string) bool {
 // build targets.
 func (b *BaseState) Completed() bool {
 	return b.completed
+}
+
+// PreparedRun returns the completed last run of the base build, and
+// false when that run prepared no delta build or another one than the
+// delta build that continues from the base build.
+func (b *BaseState) PreparedRun() (PreparedRun, bool) {
+	if b.preparedRun == nil {
+		return PreparedRun{}, false
+	}
+	return *b.preparedRun, true
 }
 
 // mergeBaseState returns the state of a build that continues from base,
@@ -998,6 +1028,7 @@ func (hfs *HashFS) setState(ctx context.Context, state *pb.State, afterSet func(
 		hfs.buildTargets = nil
 		clog.Infof(ctx, "no build targets")
 	}
+	hfs.preparedRun = preparedRunFromProto(state.GetBuildTargets().GetRun())
 	var fsm FileInfoer = osfsInfoer{}
 	if hfs.opt.FSMonitor != nil && state.LastChecked != "" {
 		f, err := hfs.opt.FSMonitor.Scan(ctx, state.LastChecked)
@@ -1363,6 +1394,7 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 	if hfs.buildTargets != nil {
 		state.BuildTargets = &pb.BuildTargets{
 			Targets: hfs.buildTargets,
+			Run:     hfs.preparedRun.proto(),
 		}
 	}
 	hfs.missingOutputs.Range(func(key, value any) bool {
