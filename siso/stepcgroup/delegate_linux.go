@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -162,9 +163,11 @@ func checkController(dir string) error {
 // startScope asks systemd for a transient scope with Delegate=yes around
 // this process and returns the cgroup of the scope and each cgroup above
 // it, nearest first. dirs are the cgroups this process is in now. The scope
-// goes into the slice of the unit this process is in and stops with that
-// unit. startScope fails where a cgroup that this process would leave
-// limits its processes, and where this process runs in a step of a build.
+// goes into the slice of the unit this process is in, stops with that unit
+// and gets the room left under the limits of the cgroups this process
+// leaves. startScope fails where one of those cgroups limits CPU time,
+// where the scope limits less than that room, with this process moved
+// back, and where this process runs in a step of a build.
 func startScope(ctx context.Context, dirs []string) ([]string, error) {
 	if i := slices.IndexFunc(dirs, isPoolDir); i >= 0 {
 		return nil, fmt.Errorf("this process runs in a step of another siso build, in cgroup %s", dirs[i])
@@ -178,28 +181,17 @@ func startScope(ctx context.Context, dirs []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkLeftLimits(dirs, placement.keptDir); err != nil {
+	leftDirs, err := findLeftDirs(dirs, placement.keptDir)
+	if err != nil {
 		return nil, err
 	}
-	name := "siso-" + strconv.Itoa(os.Getpid()) + ".scope"
-	properties := []systemd.Property{
-		// PID 0 is the process that sends the request. The pid of this
-		// process in its pid namespace may name another process for
-		// systemd.
-		systemd.PropPids(0),
-		{Name: "Delegate", Value: dbus.MakeVariant(true)},
-		// A step that the kernel kills for memory does not stop the
-		// build.
-		{Name: "OOMPolicy", Value: dbus.MakeVariant("continue")},
+	room, err := readScopeRoom(leftDirs)
+	if err != nil {
+		return nil, err
 	}
-	if placement.unit != "" {
-		properties = append(properties,
-			systemd.PropSlice(placement.slice),
-			systemd.PropBindsTo(placement.unit),
-			systemd.PropAfter(placement.unit))
-	}
+	name := newScopeName()
 	result := make(chan string, 1)
-	if _, err := conn.StartTransientUnitContext(ctx, name, jobModeFail.name, properties, result); err != nil {
+	if _, err := conn.StartTransientUnitContext(ctx, name, jobModeFail.name, scopeProperties(placement, room), result); err != nil {
 		return nil, fmt.Errorf("could not ask systemd for scope %s: %w", name, err)
 	}
 	select {
@@ -221,30 +213,108 @@ func startScope(ctx context.Context, dirs []string) ([]string, error) {
 	if len(scopeDirs) == 0 || filepath.Base(scopeDirs[0]) != name {
 		return nil, fmt.Errorf("systemd started scope %s, but this process is not in it: it is in cgroups %s", name, scopeDirs)
 	}
+	if err := leaveScopeIfLooser(room, scopeDirs[0], dirs[0]); err != nil {
+		return nil, err
+	}
 	clog.Infof(ctx, "systemd started scope %s around this process", name)
 	return scopeDirs, nil
 }
 
-// checkLeftLimits fails where one of the cgroups in dirs that a scope in
-// keptDir leaves limits the memory, the CPU time or the tasks of its
-// processes. dirs are the cgroups this process is in, nearest first.
-func checkLeftLimits(dirs []string, keptDir string) error {
+// newScopeName returns the name of a new scope around this process. The
+// name is random, as the pid of siso is the same in each nsjail sandbox and
+// two builds at once need two scopes.
+func newScopeName() string {
+	return fmt.Sprintf("siso-%08x.scope", rand.Uint32())
+}
+
+// findLeftDirs returns the cgroups in dirs that a scope in keptDir leaves.
+// dirs are the cgroups this process is in, nearest first.
+func findLeftDirs(dirs []string, keptDir string) ([]string, error) {
 	kept := slices.IndexFunc(dirs, func(dir string) bool {
 		return dir == keptDir || strings.HasPrefix(keptDir, dir+string(filepath.Separator))
 	})
 	if kept < 0 {
-		return fmt.Errorf("cgroup %s of systemd is outside the cgroups %s of this process", keptDir, dirs)
+		return nil, fmt.Errorf("cgroup %s from systemd is outside the cgroups %s this process is in", keptDir, dirs)
 	}
-	for _, dir := range dirs[:kept] {
-		limited, err := machineresources.IsCgroupLimited(dir)
-		if err != nil {
-			return err
-		}
-		if limited {
-			return fmt.Errorf("cgroup %s limits the memory, CPU time or tasks of siso, and a scope would leave that limit behind; set the limit on a systemd unit with Delegate=yes that runs the build", dir)
-		}
+	return dirs[:kept], nil
+}
+
+// readScopeRoom reads the limits for a scope that leaves the cgroups in
+// leftDirs: the room left under their limits, so that the scope together
+// with the processes left in those cgroups fits within the limits. It fails
+// where one of the cgroups limits CPU time, as the CPU time used by the
+// processes left behind changes from one moment to the next.
+func readScopeRoom(leftDirs []string) (machineresources.CgroupLimits, error) {
+	cpus, cpuLimited, err := machineresources.ReadCPUQuota(leftDirs)
+	if err != nil {
+		return machineresources.CgroupLimits{}, err
 	}
-	return nil
+	if cpuLimited {
+		return machineresources.CgroupLimits{}, fmt.Errorf("the cgroups %s limit CPU time to %g CPUs, which a limit on a scope cannot divide with the processes left in them; set the limit on a systemd unit with Delegate=yes that runs the build", leftDirs, cpus)
+	}
+	return machineresources.ReadCgroupRoom(leftDirs)
+}
+
+// scopeProperties returns the properties of a scope around this process,
+// placed by placement and limited to room.
+func scopeProperties(placement scopePlacement, room machineresources.CgroupLimits) []systemd.Property {
+	properties := []systemd.Property{
+		// PID 0 is the process that sends the request. The pid of this
+		// process in its pid namespace may name another process for
+		// systemd.
+		systemd.PropPids(0),
+		{Name: "Delegate", Value: dbus.MakeVariant(true)},
+		// A step that the kernel kills for memory does not stop the
+		// build.
+		{Name: "OOMPolicy", Value: dbus.MakeVariant("continue")},
+	}
+	properties = append(properties, limitProperties(room)...)
+	if placement.unit != "" {
+		properties = append(properties,
+			systemd.PropSlice(placement.slice),
+			systemd.PropBindsTo(placement.unit),
+			systemd.PropAfter(placement.unit))
+	}
+	return properties
+}
+
+// limitProperties returns the properties of a systemd unit that set
+// limits.
+// https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html,
+// checked 2026-11-10.
+func limitProperties(limits machineresources.CgroupLimits) []systemd.Property {
+	var properties []systemd.Property
+	properties = appendLimitProperty(properties, "MemoryMax", limits.MemoryMax)
+	properties = appendLimitProperty(properties, "MemoryHigh", limits.MemoryHigh)
+	return appendLimitProperty(properties, "TasksMax", limits.Tasks)
+}
+
+// appendLimitProperty appends the property name that sets limit to
+// properties, where limit is set.
+func appendLimitProperty[T ~uint64](properties []systemd.Property, name string, limit *T) []systemd.Property {
+	if limit == nil {
+		return properties
+	}
+	return append(properties, systemd.Property{Name: name, Value: dbus.MakeVariant(uint64(*limit))})
+}
+
+// leaveScopeIfLooser moves this process from the scope in scopeDir back
+// into the cgroup in oldDir and fails, where the scope limits the memory
+// or the tasks of the processes in it less than room does, or where its
+// limits cannot be read. It fails with ErrStuckInScope where this process
+// cannot move back.
+func leaveScopeIfLooser(room machineresources.CgroupLimits, scopeDir, oldDir string) error {
+	limits, err := machineresources.ReadCgroupLimits([]string{scopeDir})
+	if err == nil && limits.Within(room) {
+		return nil
+	}
+	if err == nil {
+		err = fmt.Errorf("scope %s limits %s, less than %s, the room left in the cgroups siso left; set the limits on a systemd unit with Delegate=yes that runs the build", scopeDir, limits, room)
+	}
+	if moveErr := moveProcess(oldDir); moveErr != nil {
+		return fmt.Errorf("%w: %w: %w", ErrStuckInScope, err, moveErr)
+	}
+	return err
 }
 
 // isPoolDir reports whether the cgroup in dir contains the cgroups for
@@ -421,8 +491,7 @@ func findSessionBus() (string, error) {
 // moveIntoLeaf moves this process into a new cgroup below dir, so that dir
 // can enable controllers for the cgroups for steps.
 func moveIntoLeaf(dir string) error {
-	self := strconv.Itoa(os.Getpid())
-	leaf := filepath.Join(dir, "siso-"+self+"-main")
+	leaf := filepath.Join(dir, "siso-"+ownPID()+"-main")
 	err := os.Mkdir(leaf, 0o755)
 	if errors.Is(err, os.ErrExist) {
 		// An earlier siso with the same pid left it.
@@ -433,8 +502,22 @@ func moveIntoLeaf(dir string) error {
 	if err != nil {
 		return fmt.Errorf("could not create the cgroup of siso: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(leaf, "cgroup.procs"), []byte(self), 0); err != nil {
-		return errors.Join(fmt.Errorf("could not move siso into cgroup %s: %w", leaf, err), os.Remove(leaf))
+	if err := moveProcess(leaf); err != nil {
+		return errors.Join(err, os.Remove(leaf))
 	}
 	return nil
+}
+
+// moveProcess moves this process into the cgroup in dir.
+func moveProcess(dir string) error {
+	if err := os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte(ownPID()), 0); err != nil {
+		return fmt.Errorf("could not move siso into cgroup %s: %w", dir, err)
+	}
+	return nil
+}
+
+// ownPID returns the pid of this process in the text form that cgroup files
+// use.
+func ownPID() string {
+	return strconv.Itoa(os.Getpid())
 }

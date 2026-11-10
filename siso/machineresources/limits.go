@@ -32,23 +32,24 @@ func (r *Reader) ReadProcessLimits() (ProcessLimits, error) {
 	if err != nil {
 		return ProcessLimits{}, err
 	}
-	for _, dir := range r.cgroupDirs {
-		maxPids, limited, err := readCgroupValue(filepath.Join(dir, "pids.max"))
-		if err != nil {
-			return ProcessLimits{}, err
-		}
-		if !limited {
-			continue
-		}
-		currentPath := filepath.Join(dir, "pids.current")
-		current, ok, err := readCgroupValue(currentPath)
-		if err != nil {
-			return ProcessLimits{}, err
-		}
-		if !ok {
-			return ProcessLimits{}, fmt.Errorf("%s does not exist under a pids limit", currentPath)
-		}
-		limits.Tasks = min(limits.Tasks, maxPids-min(maxPids, current))
+	tasks, err := readLeastRoom(r.cgroupDirs, readTasksUsed, "pids.max")
+	if err != nil {
+		return ProcessLimits{}, err
+	}
+	if tasks != nil {
+		limits.Tasks = min(limits.Tasks, *tasks)
 	}
 	return limits, nil
+}
+
+// readTasksUsed returns the number of tasks in the cgroup v2 cgroup in dir
+// and in every cgroup below it. It fails where pids.current does not exist,
+// which a cgroup that limits tasks has.
+func readTasksUsed(dir string) (uint64, error) {
+	path := filepath.Join(dir, "pids.current")
+	current, ok, err := readCgroupValue(path)
+	if err == nil && !ok {
+		err = fmt.Errorf("%s does not exist under a pids limit", path)
+	}
+	return current, err
 }

@@ -70,8 +70,10 @@ e.g. limit the local/remote concurrencies to 10/100 respectively.
       `Delegate=yes` where it is the only process of the unit, or where
       `DelegateSubgroup=` starts every process in a cgroup below the
       unit. Elsewhere Siso asks systemd at start for a scope with
-      `Delegate=yes` in the slice of its unit, unless the cgroup it
-      leaves limits memory, CPU time or tasks.
+      `Delegate=yes` in the slice of its unit. The scope gets the room
+      left under the memory and task limits of the cgroups Siso leaves.
+      Siso does without the scope where one of those cgroups limits
+      CPU time, or where the scope limits less than that room.
 - `fastlocal`: maximum number of local executions when local is idle
       even if step is remote executable.
 - `startlocal`: maximum initial steps to run locally

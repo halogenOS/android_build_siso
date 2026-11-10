@@ -28,22 +28,19 @@ func (r *Reader) ReadFreeMemory() (Bytes, error) {
 	available, total := meminfo.available+meminfo.balloon, meminfo.total
 	free := available
 	for _, dir := range r.cgroupDirs {
-		limit, limited, err := readCgroupLimit(dir)
+		limit, err := readCgroupLimit(dir)
 		if err != nil {
 			return 0, err
 		}
-		if !limited {
+		if limit == nil {
 			continue
 		}
-		used, accounted, err := readCgroupUsed(dir)
+		used, err := readMemoryUsed(dir)
 		if err != nil {
 			return 0, err
 		}
-		if !accounted {
-			return 0, fmt.Errorf("cgroup %s limits memory without memory.current", dir)
-		}
-		outside := total - min(total, limit)
-		free = min(free, limit-min(limit, used), available-min(available, outside))
+		outside := total - min(total, *limit)
+		free = min(free, *limit-min(*limit, used), available-min(available, outside))
 	}
 	return free, nil
 }
@@ -129,21 +126,21 @@ func (s memoryStat) reclaimable() Bytes {
 	return Bytes(s.activeFile + s.inactiveFile)
 }
 
-// readCgroupLimit returns the lower of memory.max and memory.high of the
-// cgroup in dir, and whether either is set.
-func readCgroupLimit(dir string) (Bytes, bool, error) {
-	var limit Bytes
-	limited := false
-	for _, name := range []string{"memory.max", "memory.high"} {
-		n, set, err := readCgroupValue(filepath.Join(dir, name))
-		if err != nil {
-			return 0, false, err
-		}
-		if set && (!limited || Bytes(n) < limit) {
-			limit, limited = Bytes(n), true
-		}
+// readMemoryUsed returns the memory used in the cgroup v2 cgroup in dir,
+// page cache on the reclaim lists left out. It fails where the cgroup does
+// not account memory, which a cgroup that limits memory does.
+func readMemoryUsed(dir string) (Bytes, error) {
+	used, accounted, err := readCgroupUsed(dir)
+	if err == nil && !accounted {
+		err = fmt.Errorf("cgroup %s limits memory without memory.current", dir)
 	}
-	return limit, limited, nil
+	return used, err
+}
+
+// readCgroupLimit returns the lower of memory.max and memory.high of the
+// cgroup in dir, or nil if both leave it unset.
+func readCgroupLimit(dir string) (*Bytes, error) {
+	return readLeastRoom([]string{dir}, countNothingUsed[Bytes], "memory.max", "memory.high")
 }
 
 // ErrNoMemoryLimit reports that no cgroup containing this process limits
@@ -161,11 +158,11 @@ var ErrInterrupted = errors.New("interrupted")
 func (r *Reader) OpenMemoryEvents() (*MemoryEvents, error) {
 	var paths []string
 	for _, dir := range r.cgroupDirs {
-		_, limited, err := readCgroupLimit(dir)
+		limit, err := readCgroupLimit(dir)
 		if err != nil {
 			return nil, err
 		}
-		if limited {
+		if limit != nil {
 			paths = append(paths, filepath.Join(dir, "memory.events"))
 		}
 	}

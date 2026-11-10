@@ -73,7 +73,7 @@ func NewReaderIn(cgroupDirs []string) (*Reader, error) {
 		return nil, fmt.Errorf("could not open /proc: %w", err)
 	}
 	cpus := float64(len(cpuIDs))
-	quota, limited, err := readCPUQuota(cgroupDirs)
+	quota, limited, err := ReadCPUQuota(cgroupDirs)
 	if err != nil {
 		return nil, err
 	}

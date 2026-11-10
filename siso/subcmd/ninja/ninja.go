@@ -211,7 +211,9 @@ func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock fu
 // contains the memory peaks of local steps from one build to the next.
 const stepPeaksFile = ".siso_step_peaks"
 
-func (c *Command) computeLimits(ctx context.Context) build.Limits {
+// computeLimits fails where siso runs in a scope with weaker limits than
+// the cgroups it was started in, as the build would run under those limits.
+func (c *Command) computeLimits(ctx context.Context) (build.Limits, error) {
 	// compute default limits based on fstype of work dir (e.g. artfs),
 	// not of exec root.
 	limits := build.DefaultLimits(ctx)
@@ -251,10 +253,13 @@ func (c *Command) computeLimits(ctx context.Context) build.Limits {
 	var cgroupErr error
 	if limits.SizesLocal() && c.runsLocalSteps() {
 		cgroupRoot, cgroupErr = stepcgroup.Delegate(ctx)
+		if errors.Is(cgroupErr, stepcgroup.ErrStuckInScope) {
+			return build.Limits{}, cgroupErr
+		}
 	}
 	limits.SizeLocal(ctx, c.remoteFiles(limits), cgroupRoot, cgroupErr)
 	c.checkResourceLimits(ctx, limits)
-	return limits
+	return limits, nil
 }
 
 // runsLocalSteps reports whether the command builds targets, which a dry
@@ -543,7 +548,10 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 	}
 	// It mutates finalErr, hence passing over pointer.
 	defer done(&finalErr)
-	limits := c.computeLimits(ctx)
+	limits, err := c.computeLimits(ctx)
+	if err != nil {
+		return stats, err
+	}
 	bopts := c.initBuildOpts(ctx, projectID, buildPath, config, ds, hashFS, limits, traceExporter, logWriters)
 	stepPeaks := build.NewStepPeaks(filepath.Join(c.stateDir, stepPeaksFile))
 	bopts.StepPeaks = stepPeaks

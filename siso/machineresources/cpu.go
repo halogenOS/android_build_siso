@@ -20,9 +20,9 @@ func (r *Reader) CPUs() float64 {
 	return r.cpus
 }
 
-// readCPUQuota returns the least cpu.max quota of the cgroups in dirs, in
+// ReadCPUQuota returns the least cpu.max quota of the cgroups in dirs, in
 // CPU time per second, and whether any of them sets one.
-func readCPUQuota(dirs []string) (float64, bool, error) {
+func ReadCPUQuota(dirs []string) (float64, bool, error) {
 	var quota float64
 	limited := false
 	for _, dir := range dirs {

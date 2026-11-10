@@ -18,6 +18,12 @@ import (
 	"go.chromium.org/build/siso/machineresources"
 )
 
+// ErrStuckInScope reports that siso runs in a scope from systemd whose
+// limits it could not confirm to be within those of the cgroups it left, as
+// moving back into the cgroup it was in failed. A build that went on would
+// run under weaker limits than the ones it was started under.
+var ErrStuckInScope = errors.New("siso could not move back out of a scope with weaker limits")
+
 // controller is the controller that the cgroups for steps account with.
 const controller = "memory"
 
