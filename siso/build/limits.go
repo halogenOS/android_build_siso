@@ -173,7 +173,9 @@ func (l Limits) SizesLocal() bool {
 // that remote execution needs open. cgroupRoot contains the cgroups for
 // steps. Where it is nil, cgroupErr is why steps cannot run in separate
 // cgroups, or nil where none were asked for. Where the kernel does not
-// report what the sizing reads, Local is used for the whole build.
+// report the free memory, the process limits or the cgroup v2 layout,
+// Local is used for the whole build. Where only the CPU time cannot be
+// read, the local slots follow the free memory alone, up to Local.
 func (l *Limits) SizeLocal(ctx context.Context, remoteFiles uint64, cgroupRoot *stepcgroup.Root, cgroupErr error) {
 	if l.localFixed {
 		return

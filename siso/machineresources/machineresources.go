@@ -42,15 +42,13 @@ type Reader struct {
 	// it starts may use: the number of cpuIDs, or less under a cpu.max
 	// quota.
 	cpus float64
-	// readsSchedstat is whether /proc/schedstat reports run queue
-	// waits.
-	readsSchedstat bool
 }
 
 // NewReader returns a Reader for this process, which reads the cgroups
-// that contain it. It fails where the kernel does not report the files the
-// Reader needs, and where the memory limits are in cgroup v1 or the cgroup
-// v2 directory of this process cannot be found.
+// that contain it. It fails where the kernel does not report the free
+// memory or the process limits, and where the memory limits are in cgroup
+// v1 or the cgroup v2 directory containing this process cannot be found.
+// Where the CPU time cannot be read, ReadCPU fails.
 func NewReader() (*Reader, error) {
 	dirs, err := FindCgroupDirs()
 	if err != nil {
@@ -80,16 +78,11 @@ func NewReaderIn(cgroupDirs []string) (*Reader, error) {
 	if limited {
 		cpus = min(cpus, quota)
 	}
-	_, schedstatErr := proc.Schedstat()
 	r := &Reader{
-		proc:           proc,
-		cgroupDirs:     slices.Clone(cgroupDirs),
-		cpuIDs:         cpuIDs,
-		cpus:           cpus,
-		readsSchedstat: schedstatErr == nil,
-	}
-	if _, err := r.ReadCPU(); err != nil {
-		return nil, err
+		proc:       proc,
+		cgroupDirs: slices.Clone(cgroupDirs),
+		cpuIDs:     cpuIDs,
+		cpus:       cpus,
 	}
 	if _, err := r.ReadFreeMemory(); err != nil {
 		return nil, err
