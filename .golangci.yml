@@ -11,6 +11,7 @@ linters:
   enable:
     - copyloopvar
     - errorlint
+    - forbidigo
     - gomodguard
     - intrange
     - misspell
@@ -26,6 +27,15 @@ linters:
     errorlint:
       # Moving %v or %s to %w is a breaking API change.
       errorf: false
+    forbidigo:
+      forbid:
+        # Scoped by the exclusions below to the code that checks stored
+        # files against the disk.
+        - pattern: ^os\.(Lstat|Readlink)$
+          msg: call osfs.Lstat or osfs.Readlink, which wait for a thread of the blocking thread share in runtimex
+        # Scoped by the exclusions below to everything but runtimex.
+        - pattern: ^debug\.SetMaxThreads$
+          msg: call runtimex.RaiseThreadLimit, which keeps the limit used by the blocking thread share
     modernize:
       disable:
       # prefer proto.String etc over new expr for a while
@@ -62,6 +72,21 @@ linters:
           siso/subcmd/recall/recall.go|\
           )$"
         text: "(OutputFiles|Platform) is deprecated: Marked as deprecated in build/bazel/remote/execution/v2/remote_execution.proto"
+      # Steps check stored files against the disk through hashfs and
+      # the FSMonitor implementations used by it, so many goroutines
+      # lstat there at once. The rule leaves out tests and other packages.
+      - linters:
+          - forbidigo
+        path-except: "^siso/(hashfs|toolsupport/watchmanutil)/[^/]+\\.go$"
+        text: "os\\.(Lstat|Readlink)"
+      - linters:
+          - forbidigo
+        path: "_test\\.go$"
+        text: "os\\.(Lstat|Readlink)"
+      - linters:
+          - forbidigo
+        path: "^siso/runtimex/"
+        text: "debug\\.SetMaxThreads"
     paths:
       # Ignore files under third_party dir.
       - ^third_party/.*\.go$
