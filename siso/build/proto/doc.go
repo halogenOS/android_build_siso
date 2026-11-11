@@ -5,4 +5,4 @@
 // builder saves between builds.
 package proto
 
-//go:generate ../../scripts/install-protoc-gen-go protoc -I. --go_out=. --go_opt=paths=source_relative step_peak.proto
+//go:generate ../../scripts/install-protoc-gen-go protoc -I. --go_out=. --go_opt=paths=source_relative step_usage.proto

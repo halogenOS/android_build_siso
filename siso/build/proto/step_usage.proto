@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: The halogenOS Project
+// SPDX-License-Identifier: BSD-3-Clause
+
+syntax = "proto3";
+
+package siso.build;
+
+import "google/protobuf/duration.proto";
+
+option go_package = "go.chromium.org/build/siso/build/proto";
+
+// StepUsage is what one local step used when it last ran. The file is a log
+// of these records. Each record follows its size as a varint, and the last
+// record of a step is the one used.
+message StepUsage {
+  // output is the first output the step writes, as the Ninja files name it.
+  string output = 1;
+  // peak_bytes is the most memory that the step used when it ran in a
+  // separate cgroup. It is absent where it was not measured.
+  optional uint64 peak_bytes = 2;
+  // cpu_time is the user and system time that the process of the step and
+  // the processes it waited for used, and run_time is how long the process
+  // ran. Both are absent where the process did not exit with status 0.
+  google.protobuf.Duration cpu_time = 3;
+  google.protobuf.Duration run_time = 4;
+}

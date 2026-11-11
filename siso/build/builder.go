@@ -149,11 +149,11 @@ type Options struct {
 	// LastFailureTargets is a list of targets that failed in the previous build.
 	LastFailureTargets []string
 
-	// StepPeaks are the peaks of memory that local steps used when they
-	// last ran in separate cgroups, which the local slots are sized by,
-	// and where the builder saves the peaks it measures. Without it, the
-	// builder starts without peaks and saves none.
-	StepPeaks *StepPeaks
+	// StepUsage is what local steps used when they last ran, which the
+	// local slots are sized by, and where the builder saves what it
+	// measures. Without it, the builder starts without records and saves
+	// none.
+	StepUsage *StepUsageFile
 
 	// Delta is the part that the build takes in delta builds, if set:
 	// a delta build on a base build, or a build that prepares one.
@@ -410,7 +410,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		lastFailureTargets:    make(map[string]struct{}),
 	}
 	if opts.Limits.LocalSizing != nil {
-		b.localSlotSizer = newLocalSlotSizer(b.localSema, *opts.Limits.LocalSizing, opts.StepPeaks)
+		b.localSlotSizer = newLocalSlotSizer(b.localSema, *opts.Limits.LocalSizing, opts.StepUsage)
 	}
 	for _, t := range opts.LastFailureTargets {
 		b.lastFailureTargets[t] = struct{}{}

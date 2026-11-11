@@ -5,103 +5,73 @@ package build
 
 import (
 	"context"
-	"math"
 	"time"
 
 	"go.chromium.org/build/siso/machineresources"
 	"go.chromium.org/build/siso/o11y/clog"
-	"go.chromium.org/build/siso/sync/semaphore"
 )
 
-// slotSnapshot is the CPU time, the semaphore usage and the finished steps
-// at one moment.
+// slotSnapshot is the CPU time, the held slots and the CPUs expected for
+// the running steps at one moment.
 type slotSnapshot struct {
-	cpu      machineresources.CPUSample
-	usage    semaphore.Usage
-	finished int
-}
-
-// lastSnapshots are the snapshots at which the two readings that set count
-// start.
-type lastSnapshots struct {
-	// atWake is the snapshot of the previous wake of watchCPU. The reading
-	// from it adds slots as soon as it shows room on the CPUs while steps
-	// waited.
-	atWake slotSnapshot
-	// atJudgment is the snapshot at which count last grew or slots were
-	// last judged for removal. The reading from it removes slots once it
-	// covers how long the steps run, as slotMeasurement.coversStepRuns
-	// describes.
-	atJudgment slotSnapshot
+	cpu machineresources.CPUSample
+	// held and expected are the held slots and the CPUs expected for the
+	// running steps, each summed over time up to at.
+	held     time.Duration
+	expected time.Duration
+	at       time.Time
 }
 
 // slotMeasurement is the set of averages that one reading yields.
 type slotMeasurement struct {
-	held     float64 // average number of held slots
-	queued   float64 // average number of steps waiting for a slot
-	finished int     // local steps that finished
+	held float64 // average number of held slots
+	// expected is the average of the CPUs expected for the running steps.
+	expected float64
 	cpu      machineresources.CPUUse
 }
 
-// coversStepRuns reports whether every held slot turned over once on
-// average. By Little's law, the reading then covers as long as a step
-// runs, including the phases of steps that use more threads than others.
-func (m slotMeasurement) coversStepRuns() bool {
-	return float64(m.finished) >= m.held
+// runnableTasks returns the tasks that ran or waited for a CPU, on
+// average: the CPUs used by the steps and the tasks waiting for a CPU.
+func (m slotMeasurement) runnableTasks() float64 {
+	return m.cpu.Used + m.cpu.WaitingTasks
 }
 
-// load returns the runnable tasks per held slot, and the room left on the
-// CPUs usable by the build for more such tasks, with as many tasks allowed
-// to wait for a CPU as one more step adds. The CPUs are then full when a
-// step ends or falls back to one thread. It reports false where no step
-// held a slot or used a CPU.
-func (m slotMeasurement) load() (perStep, room float64, measured bool) {
-	runnable := m.cpu.Used + m.cpu.WaitingTasks
+// tasksPerStep returns the runnable tasks per held slot. It reports false
+// where no step held a slot or used a CPU.
+func (m slotMeasurement) tasksPerStep() (float64, bool) {
+	runnable := m.runnableTasks()
 	if m.held <= 0 || runnable <= 0 {
-		return 0, 0, false
-	}
-	perStep = runnable / m.held
-	return perStep, m.cpu.Spare + perStep - m.cpu.WaitingTasks, true
-}
-
-// slotsToGrowTo returns the number of slots at which the room left on the
-// CPUs is filled, expecting each slot to add the runnable tasks per held
-// slot. It reports false where the CPUs have no room or no step waited for
-// a slot.
-func (m slotMeasurement) slotsToGrowTo() (int, bool) {
-	perStep, room, measured := m.load()
-	if !measured || room < 0 || m.queued <= 0 {
 		return 0, false
 	}
-	// Steps wait for a slot also when memory limits the capacity below
-	// count, so only the steps that held or waited for a slot ask for
-	// more.
-	return int(min(math.Floor(m.held+room/perStep), m.held+math.Ceil(m.queued))), true
-}
-
-// slotsToShrinkTo returns the number of slots without the whole steps
-// formed by the tasks waiting beyond the allowance of load. It reports
-// false where no task waits beyond it.
-func (m slotMeasurement) slotsToShrinkTo() (int, bool) {
-	perStep, room, measured := m.load()
-	if !measured || room >= 0 {
-		return 0, false
-	}
-	return int(math.Ceil(m.held + room/perStep)), true
+	return runnable / m.held, true
 }
 
 // oneTaskPerStep is the runnable tasks per step before a reading measured
 // them: a step that computes runs as at least one task.
 const oneTaskPerStep = 1
 
-// watchCPU sizes count by the CPU readings until stop is closed. The
+// usableCPUs returns the CPUs that the steps could use during the
+// reading: the CPUs they used and the idle CPUs usable by the build.
+func (m slotMeasurement) usableCPUs() float64 {
+	return m.cpu.Used + m.cpu.Spare
+}
+
+// tasksPerExpectedCPU returns the runnable tasks per CPU expected for the
+// running steps, which turns the CPUs expected for a step into the tasks
+// that the reading shows for it. It is 1 where no CPUs were expected.
+func (m slotMeasurement) tasksPerExpectedCPU() float64 {
+	if m.expected <= 0 {
+		return 1
+	}
+	return m.runnableTasks() / m.expected
+}
+
+// watchCPU sizes the slots by the CPU readings until stop is closed. The
 // kernel reports no event for idle CPUs, so it wakes on a timer, after the
-// time given by readingInterval for the runnable tasks per step in the
-// latest reading that measured them. The first snapshot read without a
+// time given by readingInterval. The first snapshot read without a
 // failure starts the readings.
 func (s *localSlotSizer) watchCPU(ctx context.Context, stop <-chan struct{}) {
-	var last *lastSnapshots
-	tasksPerStep := float64(oneTaskPerStep)
+	var last *slotSnapshot
 	wake := time.NewTimer(0)
 	defer wake.Stop()
 	for {
@@ -110,95 +80,140 @@ func (s *localSlotSizer) watchCPU(ctx context.Context, stop <-chan struct{}) {
 			return
 		case <-wake.C:
 		}
-		// The CPU and the semaphore are read one right after the other,
-		// so that both readings cover the same time. Waiting for s.mu
-		// would shift one of them.
+		// The CPU, the semaphores and the expected CPUs are read one right
+		// after the other, so that the readings cover the same time.
+		// Waiting for s.mu would shift one of them.
 		cpu, err := s.reader.ReadCPU()
-		usage := s.local.Usage()
+		held := s.heldSlots()
+		expected, at := s.running.expected.read()
 		s.mu.Lock()
 		if err != nil {
 			s.cpuReadFailed(ctx, err)
 		} else {
 			s.cpuFailures.succeeded()
-			var recent slotMeasurement
-			last, recent = s.fitToCPU(ctx, last, slotSnapshot{cpu: cpu, usage: usage, finished: s.finished})
-			if perStep, _, measured := recent.load(); measured {
-				tasksPerStep = perStep
+			end := &slotSnapshot{cpu: cpu, held: held, expected: expected, at: at}
+			if last != nil {
+				s.fitToCPU(ctx, s.measureBetween(*last, *end))
 			}
+			last = end
 		}
+		interval := s.readingInterval()
 		s.mu.Unlock()
-		wake.Reset(s.readingInterval(tasksPerStep))
+		wake.Reset(interval)
 	}
 }
 
 // readingInterval returns the shortest time over which the idle CPUs read
-// are exact to tasksPerStep, the tasks allowed by load to wait for a CPU.
-// Spare counts at most the CPUs usable by the build, so a reading exact to
-// more than those shows nothing, and tasksPerStep counts at most those.
-func (s *localSlotSizer) readingInterval(tasksPerStep float64) time.Duration {
-	return time.Duration(float64(s.reader.IdleResolution()) / min(tasksPerStep, s.reader.CPUs()))
+// are exact to the tasks that a step without a record counts with, so that
+// a reading shows whether such a step fits. Those tasks count as at least
+// one task, the least a step that computes runs as, so the interval is at
+// most the idle resolution. They count as at most the CPUs usable by the
+// build, as Spare counts at most those, so a reading exact to more than
+// those shows nothing.
+func (s *localSlotSizer) readingInterval() time.Duration {
+	tasks := min(max(s.estimates.cpu.forUnrecordedStep(), oneTaskPerStep), s.reader.CPUs())
+	return time.Duration(float64(s.reader.IdleResolution()) / tasks)
 }
 
-// fitToCPU sets count from the readings that end at end, and returns the
-// snapshots at which the next readings start, with the reading since the
-// previous wake. Where last is nil, end starts the readings, and the
-// reading returned measures nothing. It adds slots from the reading since
-// the previous wake. Otherwise it removes slots from the reading since
-// slots were last judged, once that reading covers how long the steps run.
-// s.mu must be held.
-func (s *localSlotSizer) fitToCPU(ctx context.Context, last *lastSnapshots, end slotSnapshot) (*lastSnapshots, slotMeasurement) {
-	if last == nil {
-		return &lastSnapshots{atWake: end, atJudgment: end}, slotMeasurement{}
+// fitToCPU makes measured the reading that the slots are sized by, and
+// sizes the slots. Where it measured the runnable tasks per held slot,
+// they become the estimate of a step without a record. s.mu must be held.
+func (s *localSlotSizer) fitToCPU(ctx context.Context, measured slotMeasurement) {
+	if perStep, ok := measured.tasksPerStep(); ok {
+		s.estimates.cpu.observeTasksPerStep(perStep)
 	}
-	next := &lastSnapshots{atWake: end, atJudgment: last.atJudgment}
-	recent := s.measureBetween(last.atWake, end)
-	if grown, ok := recent.slotsToGrowTo(); ok && grown > s.count && s.setCount(ctx, grown, recent) {
-		next.atJudgment = end
-		return next, recent
+	s.reading = &measured
+	s.sizeSlots(ctx)
+}
+
+// heldSlots returns the slots held in the local semaphore and the pools,
+// summed over time up to now. A step in a pool gets a slot of the pool and
+// none of the local semaphore.
+func (s *localSlotSizer) heldSlots() time.Duration {
+	var held time.Duration
+	for sema := range s.semaphores(s.initial) {
+		held += sema.Usage().HeldSlots
 	}
-	judged := s.measureBetween(last.atJudgment, end)
-	if !judged.coversStepRuns() {
-		return next, recent
-	}
-	next.atJudgment = end
-	if shrunk, ok := judged.slotsToShrinkTo(); ok && shrunk < s.count {
-		s.setCount(ctx, shrunk, judged)
-	}
-	return next, recent
+	return held
 }
 
 // measureBetween returns the averages over the reading from start to end.
 func (s *localSlotSizer) measureBetween(start, end slotSnapshot) slotMeasurement {
-	elapsed := end.usage.At.Sub(start.usage.At).Seconds()
+	elapsed := end.at.Sub(start.at).Seconds()
 	return slotMeasurement{
-		held:     (end.usage.HeldSlots - start.usage.HeldSlots).Seconds() / elapsed,
-		queued:   (end.usage.Queued - start.usage.Queued).Seconds() / elapsed,
-		finished: end.finished - start.finished,
+		held:     (end.held - start.held).Seconds() / elapsed,
+		expected: (end.expected - start.expected).Seconds() / elapsed,
 		cpu:      s.reader.CPUUseBetween(start.cpu, end.cpu),
 	}
 }
 
-// setCount moves count toward fitted, as moveCount describes, and logs the
-// change with the measurement that asked for it. It reports whether count
-// changed. s.mu must be held.
-func (s *localSlotSizer) setCount(ctx context.Context, fitted int, measured slotMeasurement) bool {
-	from, moved := s.moveCount(ctx, fitted)
-	if moved {
-		clog.Infof(ctx, "local slots %d -> %d over %s: %.1f held, %.1f waiting, %.1f CPUs used by the steps, %.1f idle, %.1f tasks waiting for a CPU",
-			from, s.count, measured.cpu.Elapsed.Round(time.Millisecond), measured.held, measured.queued, measured.cpu.Used, measured.cpu.Spare, measured.cpu.WaitingTasks)
+// cpuRoomAfter returns the CPUs left for the steps that get a slot next,
+// after the steps of held, the tickets for the slots in use. It starts from
+// the CPUs usable in the latest reading, and subtracts the CPUs expected for
+// each step of held: when it started, or else the estimate of the step. It
+// returns nil without a reading, as the CPUs set no limit then, and the
+// slots are at most the start count, as ceiling describes. s.mu must be
+// held.
+func (s *localSlotSizer) cpuRoomAfter(held []*slotTicket) *cpuRoom {
+	if s.reading == nil {
+		return nil
 	}
-	return moved
+	r := &cpuRoom{left: s.reading.usableCPUs(), tasksPerCPU: s.reading.tasksPerExpectedCPU(), estimates: &s.estimates.cpu}
+	for _, t := range held {
+		if t.running == nil {
+			r.take(t.step)
+			continue
+		}
+		r.subtract(t.running.cpus)
+	}
+	return r
 }
 
-// cpuReadFailed leaves count unchanged after a failed CPU reading. After a
-// second failed reading in a row, count returns to the start count, which
-// followMemory then limits to the free memory. s.mu must be held.
+// cpuReadFailed leaves the slots as they are after a failed CPU reading.
+// After a second failed reading in a row, the latest reading no longer
+// applies, and the slots return to the start count, which sizeSlots then
+// limits to the free memory. s.mu must be held.
 func (s *localSlotSizer) cpuReadFailed(ctx context.Context, err error) {
 	if !s.cpuFailures.failed() {
-		clog.Warningf(ctx, "local slots are at a count of %d for now: %v", s.count, err)
+		clog.Warningf(ctx, "local slots follow the latest CPU reading for now: %v", err)
 		return
 	}
-	if _, moved := s.moveCount(ctx, s.initial); moved {
-		clog.Warningf(ctx, "local slots return to a count of %d: %v", s.count, err)
+	if s.reading == nil {
+		return
 	}
+	s.reading = nil
+	clog.Warningf(ctx, "local slots return to at most %d, as the CPUs cannot be read: %v", s.initial, err)
+	s.sizeSlots(ctx)
+}
+
+// cpuRoom is the CPUs left for the steps that get a slot next. A step gets
+// a slot while CPUs are left, so the CPUs are overcommitted by at most the
+// CPUs expected for the last step that got one. Each step counts with the
+// tasks that the latest reading shows for the CPUs expected for it, as
+// slotMeasurement.tasksPerExpectedCPU describes.
+type cpuRoom struct {
+	left        float64
+	tasksPerCPU float64
+	estimates   *cpuEstimates
+}
+
+// admits reports whether CPUs are left for one more step.
+func (r *cpuRoom) admits() bool {
+	return r.left > 0
+}
+
+// subtract subtracts the tasks for cpus, the CPUs expected for a step.
+func (r *cpuRoom) subtract(cpus float64) {
+	r.left -= cpus * r.tasksPerCPU
+}
+
+// take subtracts the estimate of step, which got a slot.
+func (r *cpuRoom) take(step slotStep) {
+	r.subtract(r.estimates.estimate(step))
+}
+
+// takeComing subtracts the estimate for a step still to come, which may
+// run any command, so it counts as a step without a record.
+func (r *cpuRoom) takeComing() {
+	r.subtract(r.estimates.forUnrecordedStep())
 }

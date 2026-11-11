@@ -229,8 +229,6 @@ func (r *Reader) IdleResolution() time.Duration {
 // CPUUse is the CPU load between two samples, each field an average over
 // the time between them.
 type CPUUse struct {
-	// Elapsed is the time between the two samples.
-	Elapsed time.Duration
 	// Used is the CPUs used by the processes started by this process, or
 	// without cgroup v2, by every process but this one.
 	Used float64
@@ -255,7 +253,6 @@ func (r *Reader) CPUUseBetween(earlier, later CPUSample) CPUUse {
 	idle := perSecond(later.idle - earlier.idle)
 	own := ownTimesBetween(earlier.own, later.own)
 	return CPUUse{
-		Elapsed:      elapsed,
 		Used:         max(0, used-perSecond(own.ran)),
 		Spare:        max(0, min(idle, r.cpus-used)),
 		WaitingTasks: max(0, perSecond(later.waited-earlier.waited-own.waited)),

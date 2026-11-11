@@ -144,7 +144,7 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		step.metrics.RunTime = IntervalMetric(time.Since(started))
 		step.metrics.done(ctx, step, b.start)
 		if ticket != nil {
-			ticket.finish(ctx, err)
+			ticket.finish(ctx, readCPUUse(ctx, result), err)
 		}
 		return err
 	})

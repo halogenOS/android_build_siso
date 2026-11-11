@@ -13,7 +13,8 @@ import (
 )
 
 // slotSemaphore is a semaphore of local steps, whose requests carry the
-// tickets of the steps. Without a sizer, the tickets are nil.
+// tickets of the steps. With a sizer, every request has a ticket, which the
+// admitters of the sizer read. Without a sizer, the tickets are nil.
 type slotSemaphore = semaphore.Tagged[*slotTicket]
 
 // newSlotSemaphore creates a slot semaphore with a name and capacity.
@@ -64,7 +65,7 @@ func (t *slotTicket) awaitEstimate(ctx context.Context) error {
 			s.mu.Unlock()
 			return nil
 		}
-		done, first := s.gate.await(t.step, &s.estimates)
+		done, first := s.gate.await(t.step, &s.estimates.memory)
 		t.first = first
 		s.mu.Unlock()
 		if done == nil {
@@ -85,7 +86,7 @@ func (t *slotTicket) start(ctx context.Context) *stepcgroup.Cgroup {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t.endHold(ctx)
-	t.running = s.running.started(t.step, s.takeCgroup(ctx))
+	t.running = s.running.started(t.step, s.takeCgroup(ctx), s.estimates.cpu.estimate(t.step))
 	return t.running.cgroup
 }
 
@@ -112,57 +113,58 @@ func (s *localSlotSizer) takeCgroup(ctx context.Context) *stepcgroup.Cgroup {
 	return cgroup
 }
 
-// finish marks that the step finished its run, which returned runErr, and
-// saves the peak that it measured. It must be called before the step
-// releases the slot.
-func (t *slotTicket) finish(ctx context.Context, runErr error) {
+// finish marks that the step finished its run, which used cpu and returned
+// runErr, and saves the peak and the CPU time that it measured. It must be
+// called before the step releases the slot.
+func (t *slotTicket) finish(ctx context.Context, cpu *cpuUse, runErr error) {
 	s := t.sizer
-	peak, measured := t.readPeak(ctx)
+	measured := stepUsage{peak: t.readPeak(ctx), cpu: cpu}
 	s.mu.Lock()
-	recorded, changed := t.release(peak, measured, runErr == nil)
+	changed, ok := t.release(measured, runErr == nil)
 	s.mu.Unlock()
-	if changed {
-		s.peaks.record(ctx, t.step.output, recorded)
+	if ok {
+		s.usageFile.record(ctx, t.step.output, changed)
 	}
 }
 
 // release puts back the cgroup that the step ran in, removes the step from
-// the running steps and sets the peak it measured. The slots are sized once
-// the step has released the slot it held, as localSlotSizer.slotReleased
-// describes. It returns the peak recorded for the step and true when it
-// changed. s.mu must be held.
-func (t *slotTicket) release(peak machineresources.Bytes, measured, completed bool) (machineresources.Bytes, bool) {
+// the running steps and sets the usage measured in a run that completed or
+// not. The slots are sized once the step has released the slot it held, as
+// localSlotSizer.slotReleased describes. It returns the parts of the usage
+// recorded for the step that changed, and false where none changed, as
+// stepRecords.record describes. s.mu must be held.
+func (t *slotTicket) release(measured stepUsage, completed bool) (stepUsage, bool) {
 	s := t.sizer
 	if cgroup := t.running.cgroup; cgroup != nil {
 		s.cgroups.Put(cgroup)
 	}
 	s.running.ended(t.running)
 	t.running = nil
-	recorded, changed := machineresources.Bytes(0), false
-	if measured {
-		recorded, changed = s.estimates.measured(t.step, peak, completed)
-	}
+	changed, ok := s.estimates.record(t.step, measured, completed)
 	if t.first {
 		s.gate.done(t.step.command)
 		t.first = false
 	}
-	return recorded, changed
+	return changed, ok
 }
 
-// readPeak returns the most memory that the step used, and false where it
+// readPeak returns the most memory that the step used, and nil where it
 // ran without a separate cgroup, the read failed, or the cgroup reports no
 // memory used.
-func (t *slotTicket) readPeak(ctx context.Context) (machineresources.Bytes, bool) {
+func (t *slotTicket) readPeak(ctx context.Context) *machineresources.Bytes {
 	cgroup := t.running.cgroup
 	if cgroup == nil {
-		return 0, false
+		return nil
 	}
 	peak, err := cgroup.Peak()
 	if err != nil {
 		clog.Warningf(ctx, "local slots: %v", err)
-		return 0, false
+		return nil
 	}
-	return peak, peak > 0
+	if peak == 0 {
+		return nil
+	}
+	return &peak
 }
 
 // leave marks that the step no longer waits or runs, also when it stopped

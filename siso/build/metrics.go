@@ -8,9 +8,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"time"
 
+	rpb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	log "github.com/golang/glog"
 
 	epb "go.chromium.org/build/siso/execute/proto"
@@ -196,17 +198,55 @@ func (m *StepMetric) done(ctx context.Context, step *Step, buildStart time.Time)
 		m.OutputUploadTime = IntervalMetric(md.GetOutputUploadCompletedTimestamp().AsTime().Sub(md.GetOutputUploadStartTimestamp().AsTime()))
 		m.WorkerTime = IntervalMetric(md.GetWorkerCompletedTimestamp().AsTime().Sub(md.GetWorkerStartTimestamp().AsTime()))
 	}
-	m.ExecTime = IntervalMetric(md.GetExecutionCompletedTimestamp().AsTime().Sub(md.GetExecutionStartTimestamp().AsTime()))
-	for _, any := range md.GetAuxiliaryMetadata() {
-		ru := &epb.Rusage{}
-		err := any.UnmarshalTo(ru)
-		if err == nil {
-			m.MaxRSS = ru.MaxRss
-			m.Majflt = ru.Majflt
-			m.Inblock = ru.Inblock
-			m.Oublock = ru.Oublock
-			m.Utime = IntervalMetric(time.Duration(ru.Utime.Seconds)*time.Second + time.Duration(ru.Utime.Nanos)*time.Nanosecond)
-			m.Stime = IntervalMetric(time.Duration(ru.Stime.Seconds)*time.Second + time.Duration(ru.Stime.Nanos)*time.Nanosecond)
-		}
+	m.ExecTime = IntervalMetric(executionTime(md))
+	ru, err := rusageOf(md)
+	if err != nil {
+		clog.Warningf(ctx, "metrics: %v", err)
 	}
+	if ru != nil {
+		m.MaxRSS = ru.MaxRss
+		m.Majflt = ru.Majflt
+		m.Inblock = ru.Inblock
+		m.Oublock = ru.Oublock
+		m.Utime = IntervalMetric(time.Duration(ru.Utime.Seconds)*time.Second + time.Duration(ru.Utime.Nanos)*time.Nanosecond)
+		m.Stime = IntervalMetric(time.Duration(ru.Stime.Seconds)*time.Second + time.Duration(ru.Stime.Nanos)*time.Nanosecond)
+	}
+}
+
+// rusageOf returns the resource usage of the process recorded in md, and
+// nil where md has none.
+func rusageOf(md *rpb.ExecutedActionMetadata) (*epb.Rusage, error) {
+	for _, aux := range md.GetAuxiliaryMetadata() {
+		usage := &epb.Rusage{}
+		if !aux.MessageIs(usage) {
+			continue
+		}
+		if err := aux.UnmarshalTo(usage); err != nil {
+			return nil, fmt.Errorf("could not read the resource usage of the process: %w", err)
+		}
+		return usage, nil
+	}
+	return nil, nil
+}
+
+// executionTime returns how long the execution recorded in md ran.
+func executionTime(md *rpb.ExecutedActionMetadata) time.Duration {
+	return md.GetExecutionCompletedTimestamp().AsTime().Sub(md.GetExecutionStartTimestamp().AsTime())
+}
+
+// readCPUUse returns the CPU time and the run time of the process of a
+// local step, from the resource usage that the kernel returned for it when
+// it ended, and nil where result does not record that usage. The local
+// executor records it only for a process that exited with status 0, which
+// covers the processes it waited for.
+func readCPUUse(ctx context.Context, result *rpb.ActionResult) *cpuUse {
+	md := result.GetExecutionMetadata()
+	usage, err := rusageOf(md)
+	if err != nil {
+		clog.Warningf(ctx, "local slots: the CPU time of the step is not recorded: %v", err)
+	}
+	if usage == nil {
+		return nil
+	}
+	return newCPUUse(usage.GetUtime().AsDuration()+usage.GetStime().AsDuration(), executionTime(md))
 }

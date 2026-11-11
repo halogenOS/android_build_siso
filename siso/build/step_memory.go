@@ -18,10 +18,9 @@ import (
 // files used, in this build or when it last ran before. A step of a command
 // without an estimate gets the largest estimate of any command.
 type stepEstimates struct {
-	// peaks are the most memory that each step used when it last ran, by
-	// the first output each step writes.
-	peaks     map[StepOutput]machineresources.Bytes
-	byCommand map[CommandDigest]machineresources.Bytes
+	// peaks are the most memory that each step used when it last ran, and
+	// the estimate of each command.
+	peaks stepIndex[machineresources.Bytes]
 	// largest is the largest estimate of any command.
 	largest machineresources.Bytes
 	// smallest is the smallest peak set so far, a lower bound of every
@@ -34,13 +33,6 @@ type stepEstimates struct {
 type slotStep struct {
 	output  StepOutput
 	command CommandDigest
-}
-
-// recordedPeak is the most memory that a step used when it last ran in an
-// earlier build.
-type recordedPeak struct {
-	step slotStep
-	peak machineresources.Bytes
 }
 
 // memoryUse is the memory read at one moment.
@@ -57,6 +49,8 @@ type memoryUse struct {
 // runningSteps are the local steps that run, in start order.
 type runningSteps struct {
 	steps []*runningStep
+	// expected is the sum of the CPUs expected for the steps.
+	expected expectedCPUs
 }
 
 // runningStep is a local step from the moment it starts until it ended.
@@ -65,18 +59,23 @@ type runningStep struct {
 	// cgroup is the cgroup that the step runs in, and nil when it runs
 	// without a separate cgroup.
 	cgroup *stepcgroup.Cgroup
+	// cpus is the CPUs that the step was expected to use when it started.
+	cpus float64
 }
 
-// started adds step, which runs in cgroup, and returns it for ended.
-func (r *runningSteps) started(step slotStep, cgroup *stepcgroup.Cgroup) *runningStep {
-	s := &runningStep{step: step, cgroup: cgroup}
+// started adds step, which runs in cgroup and is expected to use cpus,
+// and returns it for ended.
+func (r *runningSteps) started(step slotStep, cgroup *stepcgroup.Cgroup, cpus float64) *runningStep {
+	s := &runningStep{step: step, cgroup: cgroup, cpus: cpus}
 	r.steps = append(r.steps, s)
+	r.expected.add(cpus)
 	return s
 }
 
 // ended removes s, which started returned.
 func (r *runningSteps) ended(s *runningStep) {
 	r.steps = slices.DeleteFunc(r.steps, func(other *runningStep) bool { return other == s })
+	r.expected.add(-s.cpus)
 }
 
 // readUse returns the memory that the running steps may still take, and
@@ -164,6 +163,12 @@ func (b *memoryBudget) fitWaiting(ticket *slotTicket, place slotPlace) waitingFi
 		return noStepFits
 	}
 	return stepDoesNotFit
+}
+
+// fitsSmallest reports whether the memory left fits the smallest estimate,
+// below which no step fits.
+func (b *memoryBudget) fitsSmallest() bool {
+	return b.left >= b.estimates.smallest
 }
 
 // take subtracts the estimate of the step of ticket, which got a slot at
@@ -267,15 +272,17 @@ func (h *memoryHold) endAbove(ceiling machineresources.Bytes, estimates *stepEst
 // newStepEstimates returns the estimates that start from the peaks that
 // steps used when they last ran in earlier builds. The estimate of each
 // command starts at the largest peak of the steps that run it.
-func newStepEstimates(recorded []recordedPeak) stepEstimates {
+func newStepEstimates(recorded []recordedStep) stepEstimates {
 	e := stepEstimates{
-		peaks:     make(map[StepOutput]machineresources.Bytes),
-		byCommand: make(map[CommandDigest]machineresources.Bytes),
-		smallest:  math.MaxUint64,
+		peaks:    newStepIndex[machineresources.Bytes](),
+		smallest: math.MaxUint64,
 	}
 	for _, r := range recorded {
-		e.peaks[r.step.output] = r.peak
-		e.raiseCommand(r.step.command, r.peak)
+		if r.usage.peak == nil {
+			continue
+		}
+		e.peaks.steps[r.step.output] = *r.usage.peak
+		e.raiseCommand(r.step.command, *r.usage.peak)
 	}
 	return e
 }
@@ -284,19 +291,16 @@ func newStepEstimates(recorded []recordedPeak) stepEstimates {
 // passes here, so it also lowers the smallest peak.
 func (e *stepEstimates) raiseCommand(command CommandDigest, peak machineresources.Bytes) {
 	e.smallest = min(e.smallest, peak)
-	if peak > e.byCommand[command] {
-		e.byCommand[command] = peak
+	if peak > e.peaks.byCommand[command] {
+		e.peaks.byCommand[command] = peak
 		e.largest = max(e.largest, peak)
 	}
 }
 
 // estimate returns the estimate of step.
 func (e *stepEstimates) estimate(step slotStep) machineresources.Bytes {
-	if p, ok := e.peaks[step.output]; ok {
+	if p, ok := e.peaks.lookup(step); ok {
 		return p
-	}
-	if c, ok := e.byCommand[step.command]; ok {
-		return c
 	}
 	return e.largest
 }
@@ -308,7 +312,7 @@ func (e *stepEstimates) estimate(step slotStep) machineresources.Bytes {
 // the step may need more when it runs to the end.
 func (e *stepEstimates) measured(step slotStep, peak machineresources.Bytes, completed bool) (machineresources.Bytes, bool) {
 	e.raiseCommand(step.command, peak)
-	recorded, ok := e.peaks[step.output]
+	recorded, ok := e.peaks.steps[step.output]
 	unchanged := peak == recorded
 	if !completed {
 		unchanged = !ok || peak <= recorded
@@ -316,7 +320,7 @@ func (e *stepEstimates) measured(step slotStep, peak machineresources.Bytes, com
 	if unchanged {
 		return recorded, false
 	}
-	e.peaks[step.output] = peak
+	e.peaks.steps[step.output] = peak
 	return peak, true
 }
 
@@ -339,7 +343,7 @@ func newFirstStepGate() firstStepGate {
 // estimate and step gets nil, it is the first step of that command to run,
 // for which await returns true. That step must call done once it finished.
 func (g *firstStepGate) await(step slotStep, estimates *stepEstimates) (<-chan struct{}, bool) {
-	if _, ok := estimates.byCommand[step.command]; ok {
+	if _, ok := estimates.peaks.byCommand[step.command]; ok {
 		return nil, false
 	}
 	if done, ok := g.firstSteps[step.command]; ok {

@@ -117,8 +117,7 @@ type Tagged[T any] struct {
 
 	mu       sync.Mutex
 	capacity int
-	used     countOverTime // held slots
-	queued   countOverTime // requests waiting for a slot
+	used     OverTime[int] // held slots
 	freeTIDs []int
 	// heldTags are the tags of the requests that got the slots in use, by
 	// the thread id of the slot.
@@ -138,26 +137,6 @@ type Tagged[T any] struct {
 	reqs  atomic.Int64
 }
 
-// countOverTime is a count together with its sum over time: the time each
-// value of the count lasted, multiplied by the value.
-type countOverTime struct {
-	n     int
-	sum   time.Duration
-	since time.Time // when n last changed
-}
-
-// set changes the count to n at now.
-func (c *countOverTime) set(n int, now time.Time) {
-	c.sum = c.total(now)
-	c.n = n
-	c.since = now
-}
-
-// total returns the sum of the count over time up to now.
-func (c *countOverTime) total(now time.Time) time.Duration {
-	return c.sum + time.Duration(c.n)*now.Sub(c.since)
-}
-
 // Prioritized is a Tagged semaphore whose requests carry no tag.
 type Prioritized = Tagged[struct{}]
 
@@ -169,12 +148,9 @@ func NewPrioritized(name string, n int) *Prioritized {
 // NewTagged creates a new priority semaphore with a name and capacity,
 // whose requests carry tags of type T.
 func NewTagged[T any](name string, n int) *Tagged[T] {
-	now := time.Now()
 	s := &Tagged[T]{
 		name:         name,
 		capacity:     n,
-		used:         countOverTime{since: now},
-		queued:       countOverTime{since: now},
 		freeTIDs:     newTIDs(n),
 		heldTags:     make(map[int]T),
 		waitSpanName: "wait:" + name,
@@ -200,7 +176,7 @@ func (s *Tagged[T]) takeFreeTIDLocked(tag T) int {
 	tid := s.freeTIDs[len(s.freeTIDs)-1]
 	s.freeTIDs = s.freeTIDs[:len(s.freeTIDs)-1]
 	s.heldTags[tid] = tag
-	s.used.set(s.used.n+1, time.Now())
+	s.used.Add(1, time.Now())
 	return tid
 }
 
@@ -223,7 +199,7 @@ func (s *Tagged[T]) waitAcquire(ctx context.Context, weight int, tag T, waiting 
 
 	s.mu.Lock()
 	// If there's capacity, acquire immediately.
-	if s.used.n < s.capacity {
+	if s.used.Value() < s.capacity {
 		tid := s.takeFreeTIDLocked(tag)
 		s.mu.Unlock()
 		s.reqs.Add(1)
@@ -243,7 +219,6 @@ func (s *Tagged[T]) waitAcquire(ctx context.Context, weight int, tag T, waiting 
 	}
 	s.nextSeq++
 	heap.Push(&s.pq, req)
-	s.queued.set(s.queued.n+1, time.Now())
 	s.mu.Unlock()
 	waiting(Waiter{req: &req.requestState})
 
@@ -277,7 +252,6 @@ func (s *Tagged[T]) waitAcquire(ctx context.Context, weight int, tag T, waiting 
 		if req.index != -1 {
 			heap.Remove(&s.pq, req.index)
 		}
-		s.queued.set(s.queued.n-1, time.Now())
 		s.mu.Unlock()
 		return ctx, func(error) {}, oerr
 	}
@@ -301,7 +275,7 @@ func (s *Tagged[T]) privateRelease(tid int) {
 	s.mu.Lock()
 	released := s.released
 	// A slot held beyond a reduced capacity is not handed on.
-	if withinCapacity := s.used.n <= s.capacity; withinCapacity && released == nil {
+	if withinCapacity := s.used.Value() <= s.capacity; withinCapacity && released == nil {
 		if req := s.popWaiterLocked(); req != nil {
 			s.heldTags[tid] = req.tag
 			req.ready <- tid
@@ -313,7 +287,7 @@ func (s *Tagged[T]) privateRelease(tid int) {
 	}
 	delete(s.heldTags, tid)
 	s.freeTIDs = append(s.freeTIDs, tid)
-	s.used.set(s.used.n-1, time.Now())
+	s.used.Add(-1, time.Now())
 	s.mu.Unlock()
 	if released != nil {
 		released()
@@ -338,7 +312,6 @@ func (s *Tagged[T]) popWaiterLocked() *request[T] {
 	for s.pq.Len() > 0 {
 		req := heap.Pop(&s.pq).(*request[T])
 		if req.state.CompareAndSwap(stateWaiting, stateAcquired) {
-			s.queued.set(s.queued.n-1, time.Now())
 			return req
 		}
 		// The request was canceled, try the next one.
@@ -420,7 +393,7 @@ func (s *Tagged[T]) SetCapacity(n int) {
 	defer s.mu.Unlock()
 	s.capacity = n
 	s.addMissingTIDsLocked()
-	for s.used.n < s.capacity {
+	for s.used.Value() < s.capacity {
 		req := s.popWaiterLocked()
 		if req == nil {
 			return
@@ -437,7 +410,7 @@ func (s *Tagged[T]) SetCapacity(n int) {
 func (s *Tagged[T]) LimitToHeld(most int) []T {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.capacity = min(s.used.n, most)
+	s.capacity = min(s.used.Value(), most)
 	held := make([]T, 0, len(s.heldTags))
 	for _, tid := range slices.Sorted(maps.Keys(s.heldTags)) {
 		held = append(held, s.heldTags[tid])
@@ -496,7 +469,6 @@ func (s *Tagged[T]) AddSlot(admitter Admitter[T]) bool {
 			// next request is asked.
 			if req.state.CompareAndSwap(stateWaiting, stateAcquired) {
 				heap.Remove(&s.pq, req.index)
-				s.queued.set(s.queued.n-1, time.Now())
 				s.addSlotLocked()
 				req.ready <- s.takeFreeTIDLocked(req.tag)
 				admitter.Granted(req.tag, req.rank)
@@ -514,14 +486,14 @@ func (s *Tagged[T]) AddSlot(admitter Admitter[T]) bool {
 // addSlotLocked raises the capacity to one slot above the slots in use, or
 // by one slot when it is above them already. s.mu must be held.
 func (s *Tagged[T]) addSlotLocked() {
-	s.capacity = max(s.capacity, s.used.n) + 1
+	s.capacity = max(s.capacity, s.used.Value()) + 1
 	s.addMissingTIDsLocked()
 }
 
 // addMissingTIDsLocked reserves thread ids for the slots of the capacity
 // that have none. s.mu must be held.
 func (s *Tagged[T]) addMissingTIDsLocked() {
-	if missing := s.capacity - s.used.n - len(s.freeTIDs); missing > 0 {
+	if missing := s.capacity - s.used.Value() - len(s.freeTIDs); missing > 0 {
 		s.freeTIDs = append(s.freeTIDs, newTIDs(missing)...)
 	}
 }
@@ -538,30 +510,26 @@ func (s *Tagged[T]) Capacity() int {
 	return s.capacity
 }
 
-// Usage is the use of a semaphore from its creation up to At, summed over
-// time. The growth of a sum over an interval, divided by the interval, is
-// the average count over the interval.
+// Usage is the use of a semaphore from its creation up to the moment it
+// was read, summed over time. The growth of a sum over an interval, divided
+// by the interval, is the average count over the interval.
 type Usage struct {
-	At time.Time
 	// HeldSlots is the time slots were held, summed over slots.
 	HeldSlots time.Duration
-	// Queued is the time requests waited for a slot, summed over requests.
-	Queued time.Duration
 }
 
 // Usage returns the use of the semaphore up to now.
 func (s *Tagged[T]) Usage() Usage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
-	return Usage{At: now, HeldSlots: s.used.total(now), Queued: s.queued.total(now)}
+	return Usage{HeldSlots: s.used.Total(time.Now())}
 }
 
 // NumServs returns number of currently served.
 func (s *Tagged[T]) NumServs() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.used.n
+	return s.used.Value()
 }
 
 // NumWaits returns number of waiters.

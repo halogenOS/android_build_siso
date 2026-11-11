@@ -207,9 +207,9 @@ func (c *Command) setup(ctx context.Context) (buildPath *build.Path, doneLock fu
 	return buildPath, doneLock, resetCrashOutput, nil
 }
 
-// stepPeaksFile is the name of the file, relative to -state_dir, that
-// contains the memory peaks of local steps from one build to the next.
-const stepPeaksFile = ".siso_step_peaks"
+// stepUsageFileName is the name of the file, relative to -state_dir, that
+// contains what local steps used from one build to the next.
+const stepUsageFileName = ".siso_step_peaks"
 
 // computeLimits fails where siso runs in a scope with weaker limits than
 // the cgroups it was started in, as the build would run under those limits.
@@ -553,11 +553,11 @@ func (c *Command) Run(ctx context.Context) (stats build.Stats, finalErr error) {
 		return stats, err
 	}
 	bopts := c.initBuildOpts(ctx, projectID, buildPath, config, ds, hashFS, limits, traceExporter, logWriters)
-	stepPeaks := build.NewStepPeaks(filepath.Join(c.stateDir, stepPeaksFile))
-	bopts.StepPeaks = stepPeaks
+	stepUsage := build.NewStepUsageFile(filepath.Join(c.stateDir, stepUsageFileName))
+	bopts.StepUsage = stepUsage
 	defer func() {
-		if err := stepPeaks.Close(); err != nil {
-			clog.Warningf(ctx, "local slots: could not save the memory peaks of the steps: %v", err)
+		if err := stepUsage.Close(); err != nil {
+			clog.Warningf(ctx, "local slots: could not save the usage of the steps: %v", err)
 		}
 	}()
 	// Close waits for the load, so a run that returns earlier leaves
