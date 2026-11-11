@@ -26,22 +26,16 @@ import (
 	"go.chromium.org/build/siso/o11y/iometrics"
 	"go.chromium.org/build/siso/reapi/digest"
 	"go.chromium.org/build/siso/runtimex"
-	"go.chromium.org/build/siso/sync/semaphore"
 )
-
-// LstatSemaphore is a semaphore to control concurrent lstat,
-// to protect from thread exhaustion. b/365856347
-// An lstat on a network file system waits far longer than it uses
-// a CPU, so at least minConcurrentLstats may run at a time.
-var LstatSemaphore = semaphore.New("osfs-lstat", max(runtimex.NumCPU()*2, minConcurrentLstats))
-
-const minConcurrentLstats = 256
 
 // defaultDigestXattr is default xattr for digest. http://shortn/_8GHggPD2vw
 const defaultDigestXattr = "google.digest.sha256"
 
 // OSFS provides OS Filesystem access.
 // It counts metrics by iometrics.
+// Chtimes, Lstat, MkdirAll, Readlink and Remove run on threads of the
+// blocking thread share in runtimex, so the goroutines that call them at
+// once stay under the thread limit of the runtime.
 // It would be an interface to communicate local filesystem server,
 // in addition to local filesystem.
 type OSFS struct {
@@ -84,6 +78,30 @@ func logSlow(ctx context.Context, name string, dur time.Duration, err error) {
 	clog.Warningf(ctx, "slow op %s: %s %v\n%s", name, dur, err, buf[:n])
 }
 
+// Lstat returns what os.Lstat returns for name, called on a thread of the
+// blocking thread share in runtimex.
+func Lstat(ctx context.Context, name string) (fs.FileInfo, error) {
+	var fi fs.FileInfo
+	err := runtimex.CallOnBlockingThread(ctx, func() error {
+		var err error
+		fi, err = os.Lstat(name)
+		return err
+	})
+	return fi, err
+}
+
+// Readlink returns what os.Readlink returns for name, called on a thread
+// of the blocking thread share in runtimex.
+func Readlink(ctx context.Context, name string) (string, error) {
+	var target string
+	err := runtimex.CallOnBlockingThread(ctx, func() error {
+		var err error
+		target, err = os.Readlink(name)
+		return err
+	})
+	return target, err
+}
+
 // Chmod changes the mode of the named file to mode.
 func (ofs *OSFS) Chmod(ctx context.Context, name string, mode fs.FileMode) error {
 	started := time.Now()
@@ -98,10 +116,12 @@ func (ofs *OSFS) Chmod(ctx context.Context, name string, mode fs.FileMode) error
 // Chtimes changes the access and modification times of the named file.
 func (ofs *OSFS) Chtimes(ctx context.Context, name string, atime, mtime time.Time) error {
 	started := time.Now()
-	// workaround for cog utimes bug. b/356987531
-	_, _ = os.Stat(name)
+	err := runtimex.CallOnBlockingThread(ctx, func() error {
+		// workaround for cog utimes bug. b/356987531
+		_, _ = os.Stat(name)
 
-	err := os.Chtimes(name, atime, mtime)
+		return os.Chtimes(name, atime, mtime)
+	})
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, name, dur, err)
@@ -126,12 +146,7 @@ func (ofs *OSFS) FileSource(name string, size int64) FileSource {
 // Lstat returns a FileInfo describing the named file.
 func (ofs *OSFS) Lstat(ctx context.Context, fname string) (fs.FileInfo, error) {
 	started := time.Now()
-	var fi fs.FileInfo
-	err := LstatSemaphore.Do(ctx, func(ctx context.Context) error {
-		var err error
-		fi, err = os.Lstat(fname)
-		return err
-	})
+	fi, err := Lstat(ctx, fname)
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, fname, dur, err)
@@ -142,7 +157,9 @@ func (ofs *OSFS) Lstat(ctx context.Context, fname string) (fs.FileInfo, error) {
 // MkdirAll creates a directory named path, along with any necessary parents.
 func (ofs *OSFS) MkdirAll(ctx context.Context, dirname string, perm fs.FileMode) error {
 	started := time.Now()
-	err := os.MkdirAll(dirname, perm)
+	err := runtimex.CallOnBlockingThread(ctx, func() error {
+		return os.MkdirAll(dirname, perm)
+	})
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, dirname, dur, err)
@@ -153,7 +170,7 @@ func (ofs *OSFS) MkdirAll(ctx context.Context, dirname string, perm fs.FileMode)
 // Readlink returns the destination of the named symbolic link.
 func (ofs *OSFS) Readlink(ctx context.Context, name string) (string, error) {
 	started := time.Now()
-	target, err := os.Readlink(name)
+	target, err := Readlink(ctx, name)
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, name, dur, err)
@@ -164,7 +181,9 @@ func (ofs *OSFS) Readlink(ctx context.Context, name string) (string, error) {
 // Remove removes the named file or directory.
 func (ofs *OSFS) Remove(ctx context.Context, name string) error {
 	started := time.Now()
-	err := os.Remove(name)
+	err := runtimex.CallOnBlockingThread(ctx, func() error {
+		return os.Remove(name)
+	})
 	ofs.OpsDone(err)
 	if dur := time.Since(started); dur > 1*time.Minute {
 		logSlow(ctx, name, dur, err)

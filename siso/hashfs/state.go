@@ -731,7 +731,7 @@ func (ies *initialEntryStates) initDir(ctx context.Context, es *entryState, fi f
 
 // initSymlink initializes es as symlink.
 func (ies *initialEntryStates) initSymlink(ctx context.Context, es *entryState) bool {
-	t, err := os.Readlink(es.ent.Name)
+	t, err := ies.osfs.Readlink(ctx, es.ent.Name)
 	if err != nil {
 		es.ftype = ""
 		clog.Warningf(ctx, "failed to readlink %q: %v", es.ent.Name, err)
@@ -764,7 +764,13 @@ func (ies *initialEntryStates) initFile(ctx context.Context, es *entryState, fi 
 		// don't reconcile for source (non-generated file),
 		// as user may want to trigger build by touch.
 		src := ies.osfs.FileSource(es.ent.Name, fi.Size())
-		data, err := localDigest(ctx, src, es.ent.Name)
+		// localDigest reads the file, and each read blocks a thread.
+		var data digest.Data
+		err := runtimex.CallOnBlockingThread(ctx, func() error {
+			var err error
+			data, err = localDigest(ctx, src, es.ent.Name)
+			return err
+		})
 		if err == nil && data.Digest() == es.e.d {
 			es.et = entryEqLocal
 			if !ies.mayChangeOnDisk(es.ent.Name) {
@@ -868,7 +874,7 @@ func (ies *initialEntryStates) handleAfterLocal(ctx context.Context, es *entrySt
 	}
 	// local file would be stale.
 	// TODO: flush instead of removing local?
-	err := os.Remove(es.ent.Name)
+	err := ies.osfs.Remove(ctx, es.ent.Name)
 	if err != nil {
 		clog.Warningf(ctx, "failed to remove stale old local file %q: %v", es.ent.Name, err)
 		es.ftype = ""

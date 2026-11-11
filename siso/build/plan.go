@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -25,6 +24,7 @@ import (
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/hashfs/osfs"
 	"go.chromium.org/build/siso/o11y/clog"
+	"go.chromium.org/build/siso/runtimex"
 	"go.chromium.org/build/siso/sync/throughput"
 	"go.chromium.org/build/siso/ui"
 )
@@ -760,10 +760,10 @@ func (s *scheduler) mark(ctx context.Context, graph Graph, target Target, next S
 	return nil
 }
 
-// checkSources stats the marked source files, as many at a time as
-// osfs.LstatSemaphore allows, so the requests to a slow file system
-// overlap. It returns the error of the first missing file in the order
-// of the walk.
+// checkSources stats the marked source files, as many at a time as the
+// blocking thread share in runtimex allows, so the requests to a slow file
+// system overlap. It returns the error of the first missing file in the
+// order of the walk.
 func (s *scheduler) checkSources(ctx context.Context) error {
 	errs := make([]error, len(s.sources))
 	forEachStat(len(s.sources), func(i int) {
@@ -789,15 +789,15 @@ func (s *scheduler) checkSources(ctx context.Context) error {
 	return nil
 }
 
-// forEachStat calls f for each index below n, as many at a time as
-// osfs.LstatSemaphore allows, so the requests of f to a slow file system
-// overlap. Each worker calls f for one contiguous range of the indices, in
-// order. Neighbouring indices mostly name files in the same directory, and
-// a FUSE file system looks up the names of one directory one after another,
-// so workers on separate ranges wait less for each other than workers that
-// take the next index in turn.
+// forEachStat calls f for each index below n, as many at a time as the
+// blocking thread share in runtimex allows, so the requests of f to a slow
+// file system overlap. Each worker calls f for one contiguous range of the
+// indices, in order. Neighbouring indices mostly name files in the same
+// directory, and a FUSE file system looks up the names of one directory one
+// after another, so workers on separate ranges wait less for each other
+// than workers that take the next index in turn.
 func forEachStat(n int, f func(i int)) {
-	workers := min(osfs.LstatSemaphore.Capacity(), n)
+	workers := min(runtimex.BlockingThreadLimit(), n)
 	var wg sync.WaitGroup
 	for w := range workers {
 		wg.Go(func() {
@@ -870,7 +870,7 @@ func (s *scheduler) finish(ctx context.Context, started time.Time) error {
 	s.plan.pushReadyUnlocked()
 	nready := len(s.plan.q) + len(s.plan.ready)
 	npendings := s.plan.npendings
-	err := s.outDirs.wait(ctx)
+	err := s.outDirs.wait(ctx, s.hashFS.OS)
 	d := time.Since(started)
 	clog.Infof(ctx, "schedule finish pending:%d+ready:%d (node:%d edge:%d) in %s", npendings, nready, len(s.plan.targets), s.visited, d)
 	if d < ui.DurationThreshold {
@@ -1196,7 +1196,7 @@ func (e *ensureOutDirs) ensure(fname string) {
 
 // wait returns once run has listed the directories of all requests, and
 // then creates them.
-func (e *ensureOutDirs) wait(ctx context.Context) error {
+func (e *ensureOutDirs) wait(ctx context.Context, ofs *osfs.OSFS) error {
 	close(e.req)
 	if err := <-e.done; err != nil {
 		return err
@@ -1204,8 +1204,8 @@ func (e *ensureOutDirs) wait(ctx context.Context) error {
 	dirs := deepestDirs(e.newDirs)
 	errs := make([]error, len(dirs))
 	started := time.Now()
-	workers, err := throughput.Run(ctx, "create output dirs", len(dirs), func(_ context.Context, i int) error {
-		errs[i] = os.MkdirAll(dirs[i], 0755)
+	workers, err := throughput.Run(ctx, "create output dirs", len(dirs), func(ctx context.Context, i int) error {
+		errs[i] = ofs.MkdirAll(ctx, dirs[i], 0755)
 		return errs[i]
 	})
 	// Which creation fails first depends on timing. The error of the

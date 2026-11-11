@@ -7,8 +7,8 @@ package hashfs
 import (
 	"context"
 	"io/fs"
-	"os"
 
+	"go.chromium.org/build/siso/hashfs/osfs"
 	pb "go.chromium.org/build/siso/hashfs/proto"
 )
 
@@ -30,5 +30,5 @@ type osfsInfoer struct{}
 
 // FileInfo returns file info of the entry.
 func (osfsInfoer) FileInfo(ctx context.Context, ent *pb.Entry) (fs.FileInfo, error) {
-	return os.Lstat(ent.Name)
+	return osfs.Lstat(ctx, ent.Name)
 }

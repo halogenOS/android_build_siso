@@ -24,15 +24,15 @@ import (
 type dirInfoer interface {
 	// openDir opens the directory name. It fails with ENOTDIR when name
 	// is a symlink.
-	openDir(name string) (dirInfo, error)
+	openDir(ctx context.Context, name string) (dirInfo, error)
 }
 
 // dirInfo is an open directory.
 type dirInfo interface {
 	// info returns what os.Lstat returns for the directory.
-	info() (fs.FileInfo, error)
+	info(ctx context.Context) (fs.FileInfo, error)
 	// lstat returns what os.Lstat returns for the name in the directory.
-	lstat(name string) (fs.FileInfo, error)
+	lstat(ctx context.Context, name string) (fs.FileInfo, error)
 	io.Closer
 }
 
@@ -223,7 +223,7 @@ func (l *dirLookup) open(ctx context.Context, d *checkedDir) {
 		return
 	}
 	d.opened = true
-	d.dir, d.openErr = l.di.openDir(d.name)
+	d.dir, d.openErr = l.di.openDir(ctx, d.name)
 	if d.openErr != nil {
 		l.fallBack(ctx, d)
 	}
@@ -235,7 +235,7 @@ func (l *dirLookup) lstat(ctx context.Context, d *checkedDir, es *entryState) (f
 	l.open(ctx, d)
 	switch {
 	case d.dir != nil:
-		return d.dir.lstat(filepath.Base(es.ent.Name))
+		return d.dir.lstat(ctx, filepath.Base(es.ent.Name))
 	case errors.Is(d.openErr, syscall.ENOENT):
 		// A directory that does not exist has no names in it.
 		return nil, &fs.PathError{Op: "lstat", Path: es.ent.Name, Err: syscall.ENOENT}
@@ -321,7 +321,7 @@ func (c *dirCheck) finish(ctx context.Context, d *checkedDir) {
 		if d.recorded != nil {
 			return
 		}
-		fi, err := dir.info()
+		fi, err := dir.info(ctx)
 		if err != nil {
 			clog.Warningf(ctx, "failed to stat %q: %v", d.name, err)
 			return

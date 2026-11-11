@@ -4,6 +4,7 @@
 package hashfs
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"go.chromium.org/build/siso/runtimex"
 )
 
 var _ dirInfoer = osfsInfoer{}
@@ -20,9 +23,9 @@ var _ dirInfoer = osfsInfoer{}
 // without opening the directory for reading. With O_NOFOLLOW, a symlink
 // to a directory fails with ENOTDIR, so the store records it as a
 // symlink.
-func (osfsInfoer) openDir(name string) (dirInfo, error) {
+func (osfsInfoer) openDir(ctx context.Context, name string) (dirInfo, error) {
 	var fd int
-	err := retryOnEINTR(func() error {
+	err := callOnBlockingThread(ctx, func() error {
 		var err error
 		fd, err = unix.Open(name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		return err
@@ -39,9 +42,9 @@ type pathDir struct {
 	fd   int
 }
 
-func (d *pathDir) info() (fs.FileInfo, error) {
+func (d *pathDir) info(ctx context.Context) (fs.FileInfo, error) {
 	st := &syscall.Stat_t{}
-	err := retryOnEINTR(func() error {
+	err := callOnBlockingThread(ctx, func() error {
 		return unix.Fstat(d.fd, asUnixStat(st))
 	})
 	if err != nil {
@@ -53,9 +56,9 @@ func (d *pathDir) info() (fs.FileInfo, error) {
 // lstat returns what os.Lstat returns for the name in d, with one lookup
 // of name relative to d instead of a lookup of every part of the full
 // path.
-func (d *pathDir) lstat(name string) (fs.FileInfo, error) {
+func (d *pathDir) lstat(ctx context.Context, name string) (fs.FileInfo, error) {
 	st := &syscall.Stat_t{}
-	err := retryOnEINTR(func() error {
+	err := callOnBlockingThread(ctx, func() error {
 		return unix.Fstatat(d.fd, name, asUnixStat(st), unix.AT_SYMLINK_NOFOLLOW)
 	})
 	if err != nil {
@@ -83,15 +86,18 @@ func asUnixStat(st *syscall.Stat_t) *unix.Stat_t {
 	return (*unix.Stat_t)(unsafe.Pointer(st))
 }
 
-// retryOnEINTR calls do again while it fails with EINTR, as os.Lstat
-// does.
-func retryOnEINTR(do func() error) error {
-	for {
-		err := do()
-		if !errors.Is(err, unix.EINTR) {
-			return err
+// callOnBlockingThread calls do on a thread of the blocking thread share
+// in runtimex, as osfs does for os.Lstat, and calls do again while it
+// fails with EINTR, as os.Lstat does.
+func callOnBlockingThread(ctx context.Context, do func() error) error {
+	return runtimex.CallOnBlockingThread(ctx, func() error {
+		for {
+			err := do()
+			if !errors.Is(err, unix.EINTR) {
+				return err
+			}
 		}
-	}
+	})
 }
 
 // statInfo is the fs.FileInfo that os.Lstat returns.

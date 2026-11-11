@@ -2748,7 +2748,10 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 	}
 	fullname := filepath.Join(pe.elems...)
 	var newDent *entry
-	dfi, err := os.Lstat(fullname)
+	// A failed lstat stores an intermediate dir, so the calls run without
+	// the cancellation of ctx.
+	fsctx := context.WithoutCancel(ctx)
+	dfi, err := osfs.Lstat(fsctx, fullname)
 	if err != nil {
 		newDent = newIntermediateDirEntry(time.Now())
 	} else {
@@ -2757,7 +2760,7 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		case isDir:
 			newDent = dirEnt
 		case dfi.Mode().Type() == fs.ModeSymlink:
-			target, err := os.Readlink(fullname)
+			target, err := osfs.Readlink(fsctx, fullname)
 			if err != nil {
 				clog.Warningf(ctx, "readlink %s: %v", fullname, err)
 				return nil, "", false

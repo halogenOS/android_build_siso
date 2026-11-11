@@ -41,7 +41,6 @@ import (
 	"go.chromium.org/build/siso/execute/remoteexec"
 	"go.chromium.org/build/siso/execute/reproxyexec"
 	"go.chromium.org/build/siso/hashfs"
-	"go.chromium.org/build/siso/hashfs/osfs"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/iometrics"
 	"go.chromium.org/build/siso/o11y/monitoring"
@@ -703,7 +702,6 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		b.stepSema,
 		hashfs.FlushSemaphore,
 		hashfs.ForgetMissingsSemaphore,
-		osfs.LstatSemaphore,
 		localCacheSemaphore,
 		reapi.FileSemaphore,
 		gccutil.Semaphore,

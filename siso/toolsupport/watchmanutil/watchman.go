@@ -9,12 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"time"
 
 	"go.chromium.org/build/siso/hashfs"
+	"go.chromium.org/build/siso/hashfs/osfs"
 	pb "go.chromium.org/build/siso/hashfs/proto"
 	"go.chromium.org/build/siso/o11y/clog"
 )
@@ -208,11 +208,11 @@ func (ws *WatchmanScan) FileInfo(ctx context.Context, ent *pb.Entry) (fs.FileInf
 	case <-ws.done:
 	default:
 		// still scanning.
-		return os.Lstat(ent.Name)
+		return osfs.Lstat(ctx, ent.Name)
 	}
 	if ws.err != nil {
 		// can't use scan's result
-		return os.Lstat(ent.Name)
+		return osfs.Lstat(ctx, ent.Name)
 	}
 	f, ok := ws.m[ent.Name]
 	if !ok {
@@ -224,5 +224,5 @@ func (ws *WatchmanScan) FileInfo(ctx context.Context, ent *pb.Entry) (fs.FileInf
 		return FileInfo{}, fs.ErrNotExist
 	}
 	// watchman uses unix time for mtime, no subsecond granularity...
-	return os.Lstat(ent.Name)
+	return osfs.Lstat(ctx, ent.Name)
 }

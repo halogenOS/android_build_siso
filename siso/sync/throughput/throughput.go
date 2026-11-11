@@ -26,15 +26,16 @@ import (
 // This keeps enough calls in flight when each call waits on a storage round
 // trip, as stat does on a network file system, and follows the storage
 // when its best count changes during the run.
+//
+// The workers reserve no threads of the blocking thread share in runtimex,
+// because each call in do that blocks a thread waits for a thread of the
+// share itself, as the calls of osfs do. At most as many workers run as
+// the share has threads.
 func Run(ctx context.Context, name string, n int, do func(context.Context, int) error) (int, error) {
 	if n == 0 {
 		return 0, nil
 	}
-	// One worker runs even when other blocking workers use the whole
-	// share, so the calls complete.
-	reserved := runtimex.ReserveBlockingThreads(n)
-	defer runtimex.ReleaseBlockingThreads(reserved)
-	highest := int64(max(1, reserved))
+	highest := int64(min(n, runtimex.BlockingThreadLimit()))
 	search := newWorkerCountSearch(min(int64(runtimex.NumCPU()), highest), highest)
 	first := search.start()
 	p := &pool{
@@ -162,7 +163,7 @@ type searchStep struct {
 // tie: a step too small for one pair to show its gain would otherwise move
 // the base one step at a time in the same direction without any evidence.
 type workerCountSearch struct {
-	highest int64 // the highest count, set by the reserved threads
+	highest int64 // the highest count, set by the blocking thread share
 	base    int64
 	probe   int64
 	step    int64 // signed: the probe is at base+step, within [1, highest]
