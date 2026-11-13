@@ -154,7 +154,8 @@ type Options struct {
 	StepUsage *StepUsageFile
 
 	// WeightsFile is an optional path to a JSON(.gz) file specifying positive
-	// integer step weights for critical-path step scheduling.
+	// integer step weights for critical-path step scheduling. Without it,
+	// steps are weighed by the run times recorded in StepUsage.
 	WeightsFile string
 
 	// Delta is the part that the build takes in delta builds, if set:
@@ -272,6 +273,7 @@ type Builder struct {
 
 	lastFailureTargets map[string]struct{}
 	weightsFile        string
+	stepUsage          *StepUsageFile
 
 	// selector selects the steps that the build runs.
 	selector stepSelector
@@ -412,6 +414,7 @@ func New(ctx context.Context, graph Graph, opts Options) (_ *Builder, err error)
 		UploadBuildNinjaFiles: opts.UploadBuildNinjaFiles,
 		lastFailureTargets:    make(map[string]struct{}),
 		weightsFile:           opts.WeightsFile,
+		stepUsage:             opts.StepUsage,
 	}
 	if opts.Limits.LocalSizing != nil {
 		b.localSlotSizer = newLocalSlotSizer(b.localSema, *opts.Limits.LocalSizing, opts.StepUsage)
@@ -550,14 +553,17 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 
 	// scheduling
 	// TODO: run asynchronously?
+	recorded := b.stepUsage.recordedIn(ctx, b.graph)
 	var sw *stepWeights
 	var weightsStart time.Time
-	if b.rebuildManifest == "" && b.weightsFile != "" {
+	if b.rebuildManifest == "" {
 		weightsStart = time.Now()
-		var werr error
-		sw, werr = loadStepWeights(b.weightsFile)
-		if werr != nil {
-			clog.Warningf(ctx, "failed to load weights file %q: %v", b.weightsFile, werr)
+		sw, err = b.selectStepWeights(recorded)
+		if err != nil {
+			return err
+		}
+		if sw == nil {
+			clog.Infof(ctx, "steps weigh 1, as no weights file is given and no step of the graph has a recorded run time")
 		}
 	}
 	var failedTargets []Target
@@ -570,7 +576,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 	}
 	stepWeightFn, matchedWeights := newStepWeightFn(b.graph, sw, failedTargets)
 	if sw != nil {
-		clog.Infof(ctx, "loaded %d output weights (%d matched graph targets), %d action rules (default=%d) from %q in %s", len(sw.outputs), matchedWeights, len(sw.rules), sw.defaultWeight, b.weightsFile, time.Since(weightsStart))
+		clog.Infof(ctx, "loaded %d output weights (%d matched graph targets), %d action rules (default=%d) from %q in %s", len(sw.outputs), matchedWeights, len(sw.rules), sw.defaultWeight, sw.source, time.Since(weightsStart))
 	}
 	schedOpts := schedulerOption{
 		NumTargets: b.graph.NumTargets(),
@@ -631,7 +637,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		clog.Infof(ctx, "limit %s -> %s=%d", k, name, pool.slots.Capacity())
 	}
 	if b.localSlotSizer != nil {
-		b.localSlotSizer.start(ctx, sizedPools, b.graph)
+		b.localSlotSizer.start(ctx, sizedPools, recorded)
 		defer b.localSlotSizer.stop(ctx)
 	}
 	readAhead, readAheadErr := startInputReadAhead(ctx, b.path.ExecRoot)

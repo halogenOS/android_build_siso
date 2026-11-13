@@ -229,7 +229,7 @@ func (c *Command) SetFlags(flagSet *flag.FlagSet) {
 	flagSet.StringVar(&c.configFilename, "load", "@config//main.star", "config filename (@config// is --config_repo_dir)")
 	flagSet.StringVar(&c.outputLocalStrategy, "output_local_strategy", "full", `strategy for output_local. "full": download all outputs. "greedy": downloads most outputs except intermediate objs. "minimum": downloads as few as possible`)
 	flagSet.StringVar(&c.depsLogFile, "deps_log", ".siso_deps", "deps log filename (relative to -C, -state_dir)")
-	flagSet.StringVar(&c.weightsFile, "weights_file", os.Getenv("SISO_WEIGHTS_FILE"), "path to step weights JSON(.gz) file (relative to workspace). can be set by $SISO_WEIGHTS_FILE")
+	flagSet.StringVar(&c.weightsFile, "weights_file", os.Getenv("SISO_WEIGHTS_FILE"), "path to step weights JSON(.gz) file (relative to workspace). can be set by $SISO_WEIGHTS_FILE [default: the run times recorded in .siso_step_peaks in -state_dir]")
 
 	flagSet.StringVar(&c.stateDir, "state_dir", "", "state directory (relative to -C) [default: same dir as build.ninja]")
 

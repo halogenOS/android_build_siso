@@ -113,9 +113,8 @@ func (f *readingFailures) succeeded() {
 	f.lastFailed = false
 }
 
-// newLocalSlotSizer returns the sizer of local. It starts each build from
-// the usage of the steps saved in usageFile, and saves there what it
-// measures.
+// newLocalSlotSizer returns the sizer of local. It saves the usage it
+// measures in usageFile.
 func newLocalSlotSizer(local *slotSemaphore, sizing LocalSizing, usageFile *StepUsageFile) *localSlotSizer {
 	return &localSlotSizer{
 		reader:     sizing.reader,
@@ -127,8 +126,9 @@ func newLocalSlotSizer(local *slotSemaphore, sizing LocalSizing, usageFile *Step
 	}
 }
 
-// start starts sizing the local slots and pools for one build of graph.
-func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool, graph Graph) {
+// start starts sizing the local slots and pools for one build, starting
+// from the usage in recorded.
+func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool, recorded []recordedStep) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pools = pools
@@ -139,7 +139,7 @@ func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool, graph Gra
 		}
 		s.cgroups = cgroups
 	}
-	s.estimates = newStepRecords(s.usageFile.recordedIn(ctx, graph))
+	s.estimates = newStepRecords(recorded)
 	s.gate = newFirstStepGate()
 	s.running = runningSteps{}
 	s.hold = memoryHold{}

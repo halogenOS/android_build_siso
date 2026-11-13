@@ -143,6 +143,11 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		}
 		step.metrics.RunTime = IntervalMetric(time.Since(started))
 		step.metrics.done(ctx, step, b.start)
+		// The run time is saved before the ticket saves the CPU time. The
+		// CPU time is read back with the run time saved for the step.
+		if err == nil {
+			b.stepUsage.record(ctx, step.def.FirstOutput(), stepUsage{runTime: &dur})
+		}
 		if ticket != nil {
 			ticket.finish(ctx, readCPUUse(ctx, result), err)
 		}

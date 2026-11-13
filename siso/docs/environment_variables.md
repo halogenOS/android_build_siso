@@ -132,6 +132,11 @@ per-output step weights (`outputs`) and optional action/default fallbacks
 (`rules`, `default`) for critical-path step scheduling (experimental).
 Weights are positive integers representing relative step costs (e.g. estimated
 execution durations).
+Without a weights file, each step weighs the run time in milliseconds that it
+took when it last ran locally in the same build directory. A step without a
+recorded run time weighs 1. The run times are recorded in `.siso_step_peaks` in
+the state directory (`-state_dir`, by default the directory that contains
+`build.ninja`).
 
 ## Monitoring
 

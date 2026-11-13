@@ -63,11 +63,14 @@ type compiledWeightRule struct {
 }
 
 // stepWeights holds predicted per-output step weights along with optional
-// action-regex and default fallback weights loaded from a weights JSON file.
+// action-regex and default fallback weights. They are loaded from a weights
+// JSON file, or taken from the run times that earlier builds recorded.
 type stepWeights struct {
 	outputs       map[string]int
 	rules         []compiledWeightRule
 	defaultWeight int
+	// source is where the weights come from, written to the log.
+	source string
 }
 
 // loadStepWeights reads predicted per-output step weights and optional

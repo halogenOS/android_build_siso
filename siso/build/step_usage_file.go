@@ -15,6 +15,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/encoding/protodelim"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -39,6 +40,9 @@ type stepUsage struct {
 	peak *machineresources.Bytes
 	// cpu is the CPU time that the step used and how long it ran.
 	cpu *cpuUse
+	// runTime is how long the step ran. The file has one run time for each
+	// step, so cpu is read back with this run time.
+	runTime *time.Duration
 }
 
 // updatedBy returns u with the parts that measured has.
@@ -49,16 +53,24 @@ func (u stepUsage) updatedBy(measured stepUsage) stepUsage {
 	if measured.cpu != nil {
 		u.cpu = measured.cpu
 	}
+	if measured.runTime != nil {
+		u.runTime = measured.runTime
+	}
 	return u
 }
 
 // usageFromRecord returns the usage in record. A CPU time without a
 // positive run time reads as not measured.
 func usageFromRecord(record *pb.StepUsage) stepUsage {
-	return stepUsage{
-		peak: (*machineresources.Bytes)(record.PeakBytes),
-		cpu:  newCPUUse(record.GetCpuTime().AsDuration(), record.GetRunTime().AsDuration()),
+	usage := stepUsage{peak: (*machineresources.Bytes)(record.PeakBytes)}
+	if record.RunTime != nil {
+		runTime := record.GetRunTime().AsDuration()
+		usage.runTime = &runTime
 	}
+	if record.CpuTime != nil {
+		usage.cpu = newCPUUse(record.GetCpuTime().AsDuration(), record.GetRunTime().AsDuration())
+	}
+	return usage
 }
 
 // newUsageRecord returns the record of usage for output.
@@ -66,7 +78,9 @@ func newUsageRecord(output StepOutput, usage stepUsage) *pb.StepUsage {
 	record := &pb.StepUsage{Output: string(output), PeakBytes: (*uint64)(usage.peak)}
 	if usage.cpu != nil {
 		record.CpuTime = durationpb.New(usage.cpu.cpuTime)
-		record.RunTime = durationpb.New(usage.cpu.runTime)
+	}
+	if usage.runTime != nil {
+		record.RunTime = durationpb.New(*usage.runTime)
 	}
 	return record
 }
