@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
@@ -275,11 +277,15 @@ type deltaRun struct {
 	copies      []string
 	copiedFiles []fileStamp
 	createdDirs []createdDir
-	// baseFiles are the files below the base dir that the state of the
-	// base build records, and the files in copies that it does not
-	// record, such as files that a step writes without declaring them,
-	// as they were before the first step ran.
-	baseFiles []fileStamp
+	// baseFileNames are the files below the base dir that the state of
+	// the base build records, and the files in copies that it does not
+	// record, such as files that a step writes without declaring them.
+	// baseFiles are their states as they were before the first step ran,
+	// stamped once by the first step that runs. A delta build whose steps
+	// are all up to date runs no command, so it stamps nothing.
+	baseFileNames []string
+	stampBase     sync.Once
+	baseFiles     []fileStamp
 }
 
 var _ stepSelector = (*deltaRun)(nil)
@@ -313,9 +319,9 @@ func newDeltaRun(ctx context.Context, path *Path, hashFS *hashfs.HashFS, opts *D
 // beforeSteps prepares the run of the steps of the delta once they are
 // scheduled: it deletes the outputs that steps of earlier delta builds
 // wrote and that no step of this build writes, records the files of the
-// base build, copies the files that the steps read below the paths that
-// their commands move, and writes their relocated path files last, so the
-// deletion of an old output does not delete one.
+// base build for prepareStep, copies the files that the steps read below
+// the paths that their commands move, and writes their relocated path
+// files last, so the deletion of an old output does not delete one.
 func (d *deltaRun) beforeSteps(ctx context.Context) error {
 	err := d.deleteOldOutputs(ctx)
 	if err != nil {
@@ -333,7 +339,7 @@ func (d *deltaRun) beforeSteps(ctx context.Context) error {
 			files = append(files, abs)
 		}
 	}
-	d.baseFiles = stampFiles(files)
+	d.baseFileNames = files
 	err = d.copyFiles(ctx)
 	if err != nil {
 		return err
@@ -373,7 +379,7 @@ func (d *deltaRun) deleteOldOutputs(ctx context.Context) error {
 
 // afterSteps deletes the relocated path files and the copies of files of
 // the base build in the delta dir that no step changed, and fails with
-// the files of the base build that changed since beforeSteps.
+// the files of the base build that changed since the first step ran.
 func (d *deltaRun) afterSteps() error {
 	errs := []error{d.deletePathFiles(), d.deleteCopies()}
 	if changed := changedFiles(d.baseFiles); len(changed) > 0 {
@@ -382,9 +388,15 @@ func (d *deltaRun) afterSteps() error {
 	return errors.Join(errs...)
 }
 
-// prepareStep deletes the outputs, the depfile and the rspfile of a step
-// in the delta before it runs.
+// prepareStep stamps the files of the base build before the first step
+// runs, and deletes the outputs, the depfile and the rspfile of a step in
+// the delta before it runs.
 func (d *deltaRun) prepareStep(ctx context.Context, step *Step) error {
+	d.stampBase.Do(func() {
+		started := time.Now()
+		d.baseFiles = stampFiles(d.baseFileNames)
+		clog.Infof(ctx, "stamped %d files of the base build in %s", len(d.baseFiles), time.Since(started))
+	})
 	files := slices.Clone(step.cmd.Outputs)
 	for _, fname := range []string{step.cmd.Depfile, step.cmd.RSPFile} {
 		if fname != "" {
