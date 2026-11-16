@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"time"
 
 	log "github.com/golang/glog"
@@ -346,11 +347,25 @@ func newestStepInput(ctx context.Context, b *Builder, stepDef StepDef, skip skip
 	if err != nil {
 		return inputState{err: fmt.Errorf("failed to load deps: %w", err)}
 	}
-	inputs := appendSeq(ins, depsIter)
-	if err := b.hashFS.CheckStored(ctx, b.path.ExecRoot, inputs); err != nil {
+	inputs := slices.Collect(appendSeq(ins, depsIter))
+	if err := b.hashFS.CheckStored(ctx, b.path.ExecRoot, b.filterUnrecordedInputs(inputs)); err != nil {
 		return inputState{err: fmt.Errorf("failed to check the stored inputs: %w", err)}
 	}
-	return newestInput(ctx, inputs, skip, b.loadUnchangedInput)
+	return newestInput(ctx, slices.Values(inputs), skip, b.loadUnchangedInput)
+}
+
+// filterUnrecordedInputs returns the inputs among ins without a state
+// recorded in b.targets. loadTargetState returns a recorded state without
+// looking at the file, so checking such an input against the stored state
+// is of no use.
+func (b *Builder) filterUnrecordedInputs(ins []string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, in := range ins {
+			if _, recorded := b.targets.Load(in); !recorded && !yield(in) {
+				return
+			}
+		}
+	}
 }
 
 // newestInput returns the state of ins, the inputs of a step, with the
