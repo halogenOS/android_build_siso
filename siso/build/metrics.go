@@ -127,6 +127,11 @@ type StepMetric struct {
 	// process of the step, as the running steps did not fit in the free
 	// memory.
 	FrozenTime IntervalMetric `json:"frozen,omitempty"`
+	// KilledRuns is the number of local runs of the step that siso killed
+	// to free their memory, each followed by a run from the start.
+	KilledRuns int `json:"killed_runs,omitempty"`
+	// KilledTime is the time that the killed runs of the step ran.
+	KilledTime IntervalMetric `json:"killed,omitempty"`
 	// QueueTime is the time it took until the worker could begin executing
 	// the action.
 	// TODO: set in reproxy mode too

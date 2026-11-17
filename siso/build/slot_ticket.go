@@ -5,6 +5,7 @@ package build
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go.chromium.org/build/siso/machineresources"
@@ -22,6 +23,11 @@ type slotSemaphore = semaphore.Tagged[*slotTicket]
 func newSlotSemaphore(name string, n int) *slotSemaphore {
 	return semaphore.NewTagged[*slotTicket](name, n)
 }
+
+// errKilledToFreeMemory is the error of a local run that the freezer killed
+// to free its memory, as slotTicket.finish returns it. The step runs again
+// from the start.
+var errKilledToFreeMemory = errors.New("siso killed the local run to free its memory")
 
 // slotTicket follows one step from the moment it waits for a slot until it
 // finished or stopped waiting.
@@ -118,13 +124,25 @@ func (s *localSlotSizer) takeCgroup(ctx context.Context) *stepcgroup.Cgroup {
 // finish marks that the step finished its run, which used cpu and returned
 // runErr, and saves the peak and the CPU time that it measured. The CPU
 // time is saved over the run time without the time the step was frozen,
-// as a frozen step uses no CPU. finish returns the time the step was
-// frozen. It must be called before the step releases the slot.
-func (t *slotTicket) finish(ctx context.Context, cpu *cpuUse, runErr error) time.Duration {
+// as a frozen step uses no CPU. finish returns the time the step was frozen
+// and the error of the run: errKilledToFreeMemory where the freezer killed
+// the run to free its memory, and runErr otherwise. A killed run did not
+// complete, so siso saves only its peak, which is the least that the next
+// run needs, and the other steps of its command wait until it finishes, as
+// firstStepGate describes. finish must be called before the step releases
+// the slot.
+func (t *slotTicket) finish(ctx context.Context, cpu *cpuUse, runErr error) (time.Duration, error) {
 	s := t.sizer
 	measured := stepUsage{peak: t.readPeak(ctx)}
 	s.mu.Lock()
+	// A run that completed before the freezer killed it does not run again.
+	killed := runErr != nil && t.running.killedForMemory()
 	frozen := t.release(ctx)
+	if killed {
+		runErr = errKilledToFreeMemory
+	} else {
+		t.endFirst()
+	}
 	if cpu != nil {
 		measured.cpu = newCPUUse(cpu.cpuTime, cpu.runTime-frozen)
 	}
@@ -133,7 +151,7 @@ func (t *slotTicket) finish(ctx context.Context, cpu *cpuUse, runErr error) time
 	if ok {
 		s.usageFile.record(ctx, t.step.output, changed)
 	}
-	return frozen
+	return frozen, runErr
 }
 
 // release puts back the cgroup that the step ran in, once the freezer could
@@ -157,11 +175,17 @@ func (t *slotTicket) release(ctx context.Context) time.Duration {
 	}
 	s.running.ended(running)
 	t.running = nil
+	return running.frozenFor
+}
+
+// endFirst lets the other steps of the command wait for a slot when the
+// step is the first of its command, as firstStepGate describes. t.sizer.mu
+// must be held.
+func (t *slotTicket) endFirst() {
 	if t.first {
-		s.gate.done(t.step.command)
+		t.sizer.gate.done(t.step.command)
 		t.first = false
 	}
-	return running.frozenFor
 }
 
 // readPeak returns the most memory that the step used, and nil where it
@@ -190,8 +214,5 @@ func (t *slotTicket) leave(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t.endHold(ctx)
-	if t.first {
-		s.gate.done(t.step.command)
-		t.first = false
-	}
+	t.endFirst()
 }

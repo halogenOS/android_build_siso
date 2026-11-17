@@ -17,11 +17,13 @@ import (
 // freezer while the free memory does not cover the growth expected of the
 // running steps that are not frozen, and thaws them, in the order in which
 // they started, once they fit again. It never freezes the oldest running
-// step that is not frozen, so one step always runs. memory.high of the pool
-// makes the kernel send a memory event once the free memory falls to the
-// growth expected of that step plus reactionGrowth. The sizer creates one
-// for each build whose steps run in separate cgroups, and calls its methods
-// with mu held, except stop.
+// step that is not frozen, so one step always runs. When that step alone
+// does not fit either, it kills the newest frozen steps to free their
+// memory, and each of them runs again from the start once it gets a slot
+// again. memory.high of the pool makes the kernel send a memory event once
+// the free memory falls to the growth expected of that step plus
+// reactionGrowth. The sizer creates one for each build whose steps run in
+// separate cgroups, and calls its methods with mu held, except stop.
 type stepFreezer struct {
 	// mu is the lock of the sizer.
 	mu      *sync.Mutex
@@ -57,6 +59,9 @@ type stepFreezer struct {
 // the cgroups of pool during the build of ctx. mu is the lock of the sizer.
 func newStepFreezer(ctx context.Context, mu *sync.Mutex, pool *stepcgroup.Pool, running *runningSteps, stuck chan<- error) *stepFreezer {
 	f := &stepFreezer{mu: mu, pool: pool, running: running, stuck: stuck}
+	if err := pool.CheckKill(); err != nil {
+		clog.Warningf(ctx, "local slots: siso builds without killing frozen steps to free their memory: %v", err)
+	}
 	f.thawOnCancel(ctx)
 	return f
 }
@@ -105,10 +110,16 @@ func (f *stepFreezer) stop(ctx context.Context) {
 	f.thawAll(ctx, thawBuildEnded)
 }
 
-// ended thaws the cgroup that step s ran in, as thawEnded describes. It
-// ends the freeze of the step also when the thaw fails, and returns why
-// the cgroup could not be thawed.
+// ended thaws the cgroup that step s ran in, as thawEnded describes, and
+// without a log line for a step that the freezer killed to free its memory,
+// as killToFit logged the kill. It ends the freeze of the step also when
+// the thaw fails, and returns why the cgroup could not be thawed.
 func (f *stepFreezer) ended(ctx context.Context, s *runningStep) error {
+	if s.killedForMemory() {
+		err := s.cgroup.Thaw()
+		f.running.endFreeze(s)
+		return err
+	}
 	err := f.thaw(ctx, s, thawEnded)
 	if err != nil {
 		f.running.endFreeze(s)
@@ -121,13 +132,16 @@ func (f *stepFreezer) ended(ctx context.Context, s *runningStep) error {
 // frozen steps, in the order in which they started, while each fits
 // together with the steps that run, and the oldest of them when every
 // running step is frozen. It then freezes the newest running steps while
-// the free memory does not cover the reserved memory, and sets the level of
-// the pool. The reserved memory is the growth expected of the running steps
-// that are not frozen, plus reactionGrowth.
+// the free memory does not cover the reserved memory, kills frozen steps
+// when that leaves one step running and the free memory still does not
+// cover it, and sets the level of the pool. The reserved memory is the
+// growth expected of the running steps that are not frozen, plus
+// reactionGrowth.
 func (f *stepFreezer) freezeAndThawToFit(ctx context.Context, now memoryUse) memoryUse {
 	f.takeReading(now)
 	f.thawStepsThatFit(ctx, now)
 	f.freezeToFit(ctx, now)
+	f.killToFit(ctx, now)
 	f.setLevel(ctx, now)
 	now.reserved = f.reserved(now)
 	return now
@@ -162,6 +176,12 @@ func (f *stepFreezer) reserved(now memoryUse) machineresources.Bytes {
 	return f.running.unfrozenGrowth(now.growth) + f.reactionGrowth
 }
 
+// fallsShort reports whether the free memory in now, plus freed, does not
+// cover the reserved memory.
+func (f *stepFreezer) fallsShort(now memoryUse, freed machineresources.Bytes) bool {
+	return now.free+freed <= f.reserved(now)
+}
+
 // thawStepsThatFit thaws the frozen steps as freezeAndThawToFit describes.
 func (f *stepFreezer) thawStepsThatFit(ctx context.Context, now memoryUse) {
 	f.thawIfAlone(ctx)
@@ -173,7 +193,7 @@ func (f *stepFreezer) thawStepsThatFit(ctx context.Context, now memoryUse) {
 // freezeToFit freezes the newest running steps as freezeAndThawToFit
 // describes. It logs the first failed freeze in a row.
 func (f *stepFreezer) freezeToFit(ctx context.Context, now memoryUse) {
-	for now.free <= f.reserved(now) {
+	for f.fallsShort(now, 0) {
 		s := f.nextToFreeze()
 		if s == nil {
 			return
@@ -188,6 +208,33 @@ func (f *stepFreezer) freezeToFit(ctx context.Context, now memoryUse) {
 		f.running.startFreeze(s)
 		clog.Infof(ctx, "froze step %s with %d MiB free, for the %d MiB that the running steps are expected to grow by and the %d MiB they grow by before siso acts on a reading",
 			s.step.output, now.free.MiB(), f.running.unfrozenGrowth(now.growth).MiB(), f.reactionGrowth.MiB())
+	}
+}
+
+// killToFit kills the newest frozen steps through cgroup.kill, as
+// nextToKill describes, while the free memory in now, plus the memory that
+// killing the steps frees, does not cover the reserved memory. The steps
+// killed at earlier readings that did not exit yet count with the memory
+// that they free. The newest frozen step has done the least work. Each
+// killed step runs again from the start, as slotTicket.finish describes.
+// The freezer leaves a step that it cannot kill frozen until it thaws the
+// step.
+func (f *stepFreezer) killToFit(ctx context.Context, now memoryUse) {
+	freed := f.running.killedMemory(now.freedByKill)
+	for f.fallsShort(now, freed) {
+		s, alone := f.nextToKill()
+		if s == nil {
+			return
+		}
+		if err := f.pool.Kill(s.cgroup); err != nil {
+			s.freeze.state = stepKillFailed
+			clog.Warningf(ctx, "local slots: siso leaves step %s frozen until it can thaw the step, as it could not kill the step to free its memory: %v", s.step.output, err)
+			continue
+		}
+		s.freeze.state = stepKilledForMemory
+		freed += now.freedByKill[s]
+		clog.Infof(ctx, "killed step %s with %d MiB free, to free %d MiB, as step %s runs alone and the free memory does not cover the %d MiB reserved. The killed step runs again from the start later.",
+			s.step.output, now.free.MiB(), now.freedByKill[s].MiB(), alone.step.output, f.reserved(now).MiB())
 	}
 }
 
@@ -212,16 +259,17 @@ func (f *stepFreezer) thawAll(ctx context.Context, reason thawReason) {
 // setLevel sets memory.high of the pool for the memory read in now, so that
 // the kernel sends a memory event once the free memory falls to the growth
 // expected of the oldest step that is not frozen, plus reactionGrowth.
-// While no step can be frozen, it sets memory.high to max, as such an event
-// would find nothing to freeze, and the kernel would throttle the step that
-// runs. It logs the first failed write in a row.
+// While no step can be frozen or killed, it sets memory.high to max, as
+// such an event would find nothing to do, and the kernel would throttle the
+// step that runs. It logs the first failed write in a row.
 func (f *stepFreezer) setLevel(ctx context.Context, now memoryUse) {
 	target := f.reactionGrowth
 	if s := f.running.oldestUnfrozen(); s != nil {
 		target += now.growth[s]
 	}
 	var level *machineresources.Bytes
-	if f.nextToFreeze() != nil && now.free > target {
+	toKill, _ := f.nextToKill()
+	if (f.nextToFreeze() != nil || toKill != nil) && now.free > target {
 		l := now.pool + now.free - target
 		level = &l
 	}
@@ -243,6 +291,19 @@ func (f *stepFreezer) nextToFreeze() *runningStep {
 	return f.running.newestFreezable()
 }
 
+// nextToKill returns the step that killToFit kills next, the newest
+// killable step, with the step that runs alone while every other running
+// step is frozen. It returns nil for both while two or more running steps
+// are not frozen, where the pool cannot kill steps, and once the build
+// stopped.
+func (f *stepFreezer) nextToKill() (next, alone *runningStep) {
+	alone = f.running.alone()
+	if f.stopped || alone == nil || f.pool.CheckKill() != nil {
+		return nil, nil
+	}
+	return f.running.last((*runningStep).killable), alone
+}
+
 // thawOrKill thaws step s for reason. When the step cannot be thawed, it
 // kills the step, so the step fails visibly and the build does not wait on
 // a frozen step. When the step cannot be killed either, it sends the error
@@ -252,8 +313,8 @@ func (f *stepFreezer) thawOrKill(ctx context.Context, s *runningStep, reason tha
 	if thawErr == nil {
 		return
 	}
-	s.freeze.thawFailed = true
-	if err := s.cgroup.Kill(); err != nil {
+	s.freeze.state = stepThawFailed
+	if err := f.pool.Kill(s.cgroup); err != nil {
 		err = fmt.Errorf("step %s could be neither thawed nor killed: %w; %w", s.step.output, thawErr, err)
 		clog.Errorf(ctx, "local slots: %v", err)
 		// The first such step ends the build.

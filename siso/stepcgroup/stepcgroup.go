@@ -33,7 +33,8 @@ const controller = "memory"
 const poolDirPrefix = "siso-"
 
 // Pool is the set of cgroups that steps run in. A cgroup is used by one
-// step at a time and used again by later steps.
+// step at a time and used again by later steps until Kill kills its
+// processes.
 type Pool struct {
 	dir string // contains the cgroups of the pool
 	// current is memory.current of the pool, open for as long as the pool
@@ -47,6 +48,9 @@ type Pool struct {
 	// https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files,
 	// checked 2026-11-05.
 	high *os.File
+	// killErr is why Kill cannot work on the cgroups of the pool, and nil
+	// where it can.
+	killErr error
 
 	mu   sync.Mutex
 	all  []*Cgroup
@@ -89,7 +93,17 @@ func (r *Root) OpenPool() (*Pool, error) {
 	if err != nil {
 		return nil, errors.Join(err, current.Close(), os.Remove(dir))
 	}
-	return &Pool{dir: dir, current: current, high: high}, nil
+	var killErr error
+	if _, err := os.Stat(filepath.Join(dir, "cgroup.kill")); err != nil {
+		killErr = fmt.Errorf("the kernel cannot kill the processes of a cgroup: %w", err)
+	}
+	return &Pool{dir: dir, current: current, high: high, killErr: killErr}, nil
+}
+
+// CheckKill returns nil where Kill works on the cgroups of the pool, and why
+// it does not otherwise. A kernel before Linux 5.14 has no cgroup.kill.
+func (p *Pool) CheckKill() error {
+	return p.killErr
 }
 
 // enableController enables the controller for the cgroups below dir.
@@ -122,11 +136,31 @@ func (p *Pool) Take() (*Cgroup, error) {
 	return c, nil
 }
 
-// Put returns a cgroup that its step no longer uses.
+// Put returns a cgroup that its step no longer uses. Take never returns a
+// cgroup again once Kill killed its processes, and Close removes it.
 func (p *Pool) Put(c *Cgroup) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.free = append(p.free, c)
+	if !c.killed {
+		p.free = append(p.free, c)
+	}
+}
+
+// Kill kills every process in cgroup c of the pool with SIGKILL, also while
+// c is frozen.
+// https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files,
+// checked 2026-11-05.
+// Linux 6.18 also kills every process started in c after the kill, at its
+// start, so Take does not return c again.
+func (p *Pool) Kill(c *Cgroup) error {
+	path := filepath.Join(c.dir, "cgroup.kill")
+	if err := os.WriteFile(path, []byte("1"), 0); err != nil {
+		return fmt.Errorf("could not kill the processes in cgroup %s: %w", c.dir, err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c.killed = true
+	return nil
 }
 
 // MemoryEventsPath returns the path of memory.events of the pool, which the
@@ -207,6 +241,9 @@ type Cgroup struct {
 	peak *os.File
 	// current is memory.current, open for as long as the cgroup exists.
 	current *os.File
+	// killed is whether Pool.Kill killed the processes of the cgroup.
+	// Pool.mu protects it.
+	killed bool
 }
 
 func newCgroup(dir string) (*Cgroup, error) {
@@ -246,6 +283,12 @@ func (c *Cgroup) Current() (machineresources.Bytes, error) {
 	return readBytes(c.current)
 }
 
+// MemoryFreedByKill returns the memory that Kill frees once the processes
+// in the cgroup exited, as machineresources.ReadMemoryFreedByKill describes.
+func (c *Cgroup) MemoryFreedByKill() (machineresources.Bytes, error) {
+	return machineresources.ReadMemoryFreedByKill(c.dir)
+}
+
 // Freeze stops the processes in the cgroup until Thaw. They still use
 // memory while frozen. The kernel stops them after Freeze returns. A fatal
 // signal still kills them.
@@ -268,18 +311,6 @@ func (c *Cgroup) setFrozen(frozen bool) error {
 	}
 	if err := os.WriteFile(path, []byte(value), 0); err != nil {
 		return fmt.Errorf("could not %s cgroup %s: %w", action, c.dir, err)
-	}
-	return nil
-}
-
-// Kill kills every process in the cgroup with SIGKILL, also while the
-// cgroup is frozen.
-// https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files,
-// checked 2026-11-05.
-func (c *Cgroup) Kill() error {
-	path := filepath.Join(c.dir, "cgroup.kill")
-	if err := os.WriteFile(path, []byte("1"), 0); err != nil {
-		return fmt.Errorf("could not kill the processes in cgroup %s: %w", c.dir, err)
 	}
 	return nil
 }

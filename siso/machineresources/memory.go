@@ -126,6 +126,25 @@ func (s memoryStat) reclaimable() Bytes {
 	return Bytes(s.activeFile + s.inactiveFile)
 }
 
+// ReadMemoryFreedByKill returns the memory that killing every process in
+// the cgroup v2 cgroup in dir frees: memory.current less what memory.stat
+// counts as file, the page cache and the tmpfs and shared memory, which stay
+// charged to the cgroup after its processes ended.
+func ReadMemoryFreedByKill(dir string) (Bytes, error) {
+	current, accounted, err := readCgroupValue(filepath.Join(dir, "memory.current"))
+	if err != nil {
+		return 0, err
+	}
+	if !accounted {
+		return 0, fmt.Errorf("cgroup %s does not account memory", dir)
+	}
+	var file uint64
+	if err := readFlatKeyed(filepath.Join(dir, "memory.stat"), map[string]*uint64{"file": &file}); err != nil {
+		return 0, err
+	}
+	return Bytes(current) - min(Bytes(current), Bytes(file)), nil
+}
+
 // readMemoryUsed returns the memory used in the cgroup v2 cgroup in dir,
 // page cache on the reclaim lists left out. It fails where the cgroup does
 // not account memory, which a cgroup that limits memory does.

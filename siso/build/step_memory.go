@@ -42,15 +42,21 @@ type memoryUse struct {
 	// pool is the memory that the pool of the step cgroups uses, as
 	// memory.high of the pool counts it.
 	pool machineresources.Bytes
-	// growth is the memory that each running step may still take, as
-	// runningSteps.readUse returns it.
-	growth map[*runningStep]machineresources.Bytes
-	// used is the memory that the running steps use now, as
-	// runningSteps.readUse returns it.
-	used machineresources.Bytes
+	stepsMemory
 	// reserved is the memory kept free for the running steps, as
 	// stepFreezer.freezeAndThawToFit sets it.
 	reserved machineresources.Bytes
+}
+
+// stepsMemory is the memory of the running steps read at one moment, as
+// runningSteps.readUse returns it.
+type stepsMemory struct {
+	// growth is the memory that each running step may still take.
+	growth map[*runningStep]machineresources.Bytes
+	// used is the memory that the running steps use now.
+	used machineresources.Bytes
+	// freedByKill is the memory that killing each running step frees.
+	freedByKill map[*runningStep]machineresources.Bytes
 }
 
 // runningSteps are the local steps that run, in start order.
@@ -81,9 +87,36 @@ type runningStep struct {
 // thawed or ends.
 type stepFreeze struct {
 	since time.Time
-	// thawFailed is whether the freezer could not thaw the step, and tries
+	state freezeState
+}
+
+// freezeState is what the freezer may still do with a frozen step.
+type freezeState struct{ name string }
+
+var (
+	// stepFrozen: the freezer may thaw the step, or kill it to free its
+	// memory.
+	stepFrozen = freezeState{"frozen"}
+	// stepKillFailed: the freezer could not kill the step to free its
+	// memory, and may only thaw it.
+	stepKillFailed = freezeState{"kill failed"}
+	// stepThawFailed: the freezer could not thaw the step, and tries
 	// nothing more on it.
-	thawFailed bool
+	stepThawFailed = freezeState{"thaw failed"}
+	// stepKilledForMemory: the freezer killed the step to free its memory,
+	// and tries nothing more on it. The step runs again from the start.
+	stepKilledForMemory = freezeState{"killed for memory"}
+)
+
+// thawable reports whether the freezer may thaw a step in state s.
+func (s freezeState) thawable() bool {
+	return s == stepFrozen || s == stepKillFailed
+}
+
+// killable reports whether the freezer may kill a step in state s to free
+// its memory.
+func (s freezeState) killable() bool {
+	return s == stepFrozen
 }
 
 // frozen reports whether the step is frozen.
@@ -94,7 +127,19 @@ func (s *runningStep) frozen() bool {
 // thawable reports whether the step is frozen and the freezer may still
 // thaw it.
 func (s *runningStep) thawable() bool {
-	return s.frozen() && !s.freeze.thawFailed
+	return s.frozen() && s.freeze.state.thawable()
+}
+
+// killable reports whether the step is frozen and the freezer may still
+// kill it to free its memory.
+func (s *runningStep) killable() bool {
+	return s.frozen() && s.freeze.state.killable()
+}
+
+// killedForMemory reports whether the freezer killed the step to free its
+// memory.
+func (s *runningStep) killedForMemory() bool {
+	return s.frozen() && s.freeze.state == stepKilledForMemory
 }
 
 // started adds step, which runs in cgroup and is expected to use cpus,
@@ -114,7 +159,7 @@ func (r *runningSteps) ended(s *runningStep) {
 
 // startFreeze records that s, which is not frozen, is frozen from now on.
 func (r *runningSteps) startFreeze(s *runningStep) {
-	s.freeze = &stepFreeze{since: time.Now()}
+	s.freeze = &stepFreeze{since: time.Now(), state: stepFrozen}
 	r.work.freeze(s.cpus)
 }
 
@@ -143,6 +188,20 @@ func (r *runningSteps) oldestUnfrozen() *runningStep {
 	return r.first(func(s *runningStep) bool { return !s.frozen() })
 }
 
+// unfrozen returns the running steps that are not frozen, in start order.
+func (r *runningSteps) unfrozen() []*runningStep {
+	return slices.DeleteFunc(slices.Clone(r.steps), (*runningStep).frozen)
+}
+
+// alone returns the one running step that is not frozen, and nil when every
+// running step is frozen or when two or more are not.
+func (r *runningSteps) alone() *runningStep {
+	if unfrozen := r.unfrozen(); len(unfrozen) == 1 {
+		return unfrozen[0]
+	}
+	return nil
+}
+
 // first returns the step that started first of those that match, and nil
 // when none matches.
 func (r *runningSteps) first(match func(*runningStep) bool) *runningStep {
@@ -152,25 +211,25 @@ func (r *runningSteps) first(match func(*runningStep) bool) *runningStep {
 	return nil
 }
 
+// last returns the step that started last of those that match, and nil
+// when none matches.
+func (r *runningSteps) last(match func(*runningStep) bool) *runningStep {
+	for _, s := range slices.Backward(r.steps) {
+		if match(s) {
+			return s
+		}
+	}
+	return nil
+}
+
 // newestFreezable returns the step that started last of the steps that run
 // in a separate cgroup and are not frozen, and nil when there is none or
 // when only one running step is not frozen.
 func (r *runningSteps) newestFreezable() *runningStep {
-	var newest *runningStep
-	unfrozen := 0
-	for _, s := range r.steps {
-		if s.frozen() {
-			continue
-		}
-		unfrozen++
-		if s.cgroup != nil {
-			newest = s
-		}
-	}
-	if unfrozen < 2 {
+	if len(r.unfrozen()) < 2 {
 		return nil
 	}
-	return newest
+	return r.last(func(s *runningStep) bool { return !s.frozen() && s.cgroup != nil })
 }
 
 // unfrozenGrowth returns the sum of growth over the running steps that are
@@ -185,29 +244,50 @@ func (r *runningSteps) unfrozenGrowth(growth map[*runningStep]machineresources.B
 	return sum
 }
 
-// readUse returns the memory that each running step may still take, and
-// the memory the steps use now in the cgroups they run in. A step may still
-// take the estimate set for it minus the memory used now in its cgroup, and
-// the whole estimate without a separate cgroup, as the memory it uses is
-// not measured. A step past the estimate set for it may take nothing more,
-// so in a sum it does not hide the memory that the other steps may still
-// take. used counts only the steps in separate cgroups.
-func (r *runningSteps) readUse(estimates *stepEstimates) (growth map[*runningStep]machineresources.Bytes, used machineresources.Bytes, err error) {
-	growth = make(map[*runningStep]machineresources.Bytes, len(r.steps))
+// killedMemory returns the sum of freedByKill over the running steps that
+// the freezer killed to free their memory, and that did not exit yet.
+func (r *runningSteps) killedMemory(freedByKill map[*runningStep]machineresources.Bytes) machineresources.Bytes {
+	var sum machineresources.Bytes
+	for _, s := range r.steps {
+		if s.killedForMemory() {
+			sum += freedByKill[s]
+		}
+	}
+	return sum
+}
+
+// readUse returns the memory of the running steps. A step may still take
+// the estimate set for it minus the memory used now in its cgroup, and the
+// whole estimate without a separate cgroup, as the memory it uses is not
+// measured. A step past the estimate set for it may take nothing more, so
+// in a sum it does not hide the memory that the other steps may still take.
+// used and freedByKill count only the steps in separate cgroups.
+// freedByKill covers the steps that are not frozen too, as freezeToFit may
+// freeze them at the same reading.
+func (r *runningSteps) readUse(estimates *stepEstimates) (stepsMemory, error) {
+	use := stepsMemory{
+		growth:      make(map[*runningStep]machineresources.Bytes, len(r.steps)),
+		freedByKill: make(map[*runningStep]machineresources.Bytes, len(r.steps)),
+	}
 	for _, s := range r.steps {
 		estimate := estimates.estimate(s.step)
 		if s.cgroup == nil {
-			growth[s] = estimate
+			use.growth[s] = estimate
 			continue
 		}
 		current, err := s.cgroup.Current()
 		if err != nil {
-			return nil, 0, err
+			return stepsMemory{}, err
 		}
-		growth[s] = estimate - min(estimate, current)
-		used += current
+		use.growth[s] = estimate - min(estimate, current)
+		use.used += current
+		freed, err := s.cgroup.MemoryFreedByKill()
+		if err != nil {
+			return stepsMemory{}, err
+		}
+		use.freedByKill[s] = freed
 	}
-	return growth, used, nil
+	return use, nil
 }
 
 // memoryBudget is the free memory left for the steps that get a slot next.

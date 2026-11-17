@@ -44,7 +44,8 @@ import (
 //
 // While the running steps do not fit in the free memory, it freezes the
 // newest of them, and thaws them, oldest first, before any step gets a slot
-// again, as stepFreezer describes.
+// again. Once only one step runs and it does not fit either, it kills the
+// newest frozen steps, which run again later, as stepFreezer describes.
 type localSlotSizer struct {
 	reader     *machineresources.Reader
 	most       int // the most local slots a build may reach
@@ -450,11 +451,11 @@ func (s *localSlotSizer) readMemory() (*memoryUse, error) {
 	if err != nil {
 		return nil, err
 	}
-	growth, used, err := s.running.readUse(&s.estimates.memory)
+	steps, err := s.running.readUse(&s.estimates.memory)
 	if err != nil {
 		return nil, err
 	}
-	return &memoryUse{free: free, pool: pool, growth: growth, used: used}, nil
+	return &memoryUse{free: free, pool: pool, stepsMemory: steps}, nil
 }
 
 // limitToHeld limits the capacity of the local semaphore and of each pool
