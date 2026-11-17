@@ -768,14 +768,19 @@ func (s *scheduler) mark(ctx context.Context, graph Graph, target Target, next S
 	return nil
 }
 
-// checkSources stats the marked source files, as many at a time as the
-// blocking thread share in runtimex allows, so the requests to a slow file
-// system overlap. It returns the error of the first missing file in the
-// order of the walk.
+// checkSources stats the marked source files, which hashfs looks up at the
+// same time, and resolves those that are symlinks, as many at a time as
+// forEachStat allows. It returns the error of the first missing file in
+// the order of the walk.
 func (s *scheduler) checkSources(ctx context.Context) error {
-	errs := make([]error, len(s.sources))
-	forEachStat(len(s.sources), func(i int) {
-		errs[i] = s.statSource(ctx, s.sources[i].fname)
+	fnames := make([]string, len(s.sources))
+	for i, src := range s.sources {
+		fnames[i] = src.fname
+	}
+	results := s.hashFS.StatMtimeAll(ctx, s.path.ExecRoot, fnames)
+	errs := make([]error, len(results))
+	forEachStat(len(results), func(i int) {
+		errs[i] = s.resolveSource(ctx, fnames[i], results[i])
 	})
 	defer func() {
 		s.sources = nil
@@ -817,9 +822,11 @@ func forEachStat(n int, f func(i int)) {
 	wg.Wait()
 }
 
-func (s *scheduler) statSource(ctx context.Context, fname string) error {
-	fi, err := s.hashFS.StatMtime(ctx, s.path.ExecRoot, fname)
-	if err == nil && fi.Target() != "" {
+// resolveSource returns the error of result, the stat of the source file
+// fname, or for a symlink, the error of the stat of the file it points to.
+func (s *scheduler) resolveSource(ctx context.Context, fname string, result hashfs.StatResult) error {
+	err := result.Err
+	if err == nil && result.FileInfo.Target() != "" {
 		// resolve symlink for source file.
 		fsys := s.hashFS.FileSystem(ctx, s.path.ExecRoot)
 		_, err = fsys.Stat(fname)

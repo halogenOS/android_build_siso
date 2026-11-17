@@ -78,6 +78,19 @@ func logSlow(ctx context.Context, name string, dur time.Duration, err error) {
 	clog.Warningf(ctx, "slow op %s: %s %v\n%s", name, dur, err, buf[:n])
 }
 
+// CallOp calls op, an operation on the file name, on a thread of the
+// blocking thread share in runtimex, and counts it in the metrics and
+// logs it when slow, as the other operations of ofs do.
+func (ofs *OSFS) CallOp(ctx context.Context, name string, op func() error) error {
+	started := time.Now()
+	err := runtimex.CallOnBlockingThread(ctx, op)
+	ofs.OpsDone(err)
+	if dur := time.Since(started); dur > 1*time.Minute {
+		logSlow(ctx, name, dur, err)
+	}
+	return err
+}
+
 // Lstat returns what os.Lstat returns for name, called on a thread of the
 // blocking thread share in runtimex.
 func Lstat(ctx context.Context, name string) (fs.FileInfo, error) {

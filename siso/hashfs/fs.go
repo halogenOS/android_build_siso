@@ -521,16 +521,18 @@ func (hfs *HashFS) CheckStored(ctx context.Context, root string, fnames iter.Seq
 
 // Stat returns a FileInfo at root/fname.
 func (hfs *HashFS) Stat(ctx context.Context, root, fname string) (FileInfo, error) {
-	return hfs.stat(ctx, root, fname, true)
+	return hfs.stat(ctx, root, fname, true, hfs.OS.Lstat)
 }
 
 // StatMtime is like Stat but does not queue a digest for a new entry.
 // Use it where only the existence, mtime or size of a file matters.
 func (hfs *HashFS) StatMtime(ctx context.Context, root, fname string) (FileInfo, error) {
-	return hfs.stat(ctx, root, fname, false)
+	return hfs.stat(ctx, root, fname, false, hfs.OS.Lstat)
 }
 
-func (hfs *HashFS) stat(ctx context.Context, root, fname string, needCompute bool) (FileInfo, error) {
+// stat returns a FileInfo at root/fname, and looks the file up on the
+// disk with lstat when it needs to.
+func (hfs *HashFS) stat(ctx context.Context, root, fname string, needCompute bool, lstat func(context.Context, string) (fs.FileInfo, error)) (FileInfo, error) {
 	if log.V(1) {
 		clog.Infof(ctx, "stat @%s %s", root, fname)
 	}
@@ -550,7 +552,7 @@ func (hfs *HashFS) stat(ctx context.Context, root, fname string, needCompute boo
 			// where hashfs doesn't know. e.g. add new file
 			// in the directory by local run.
 			fullname := makeFullpath(root, fname)
-			lfi, err := hfs.OS.Lstat(ctx, fullname)
+			lfi, err := lstat(ctx, fullname)
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
 				// virtually created dir in hashfs,
@@ -583,14 +585,14 @@ func (hfs *HashFS) stat(ctx context.Context, root, fname string, needCompute boo
 	}
 	fullname := makeFullpath(root, fname)
 	e = newLocalEntry()
-	e.init(ctx, fullname, hfs.executables, hfs.OS)
+	fi, err := lstat(ctx, fullname)
+	e.initFromLstat(ctx, fullname, fi, err, hfs.executables, hfs.OS)
 	if log.V(1) {
 		clog.Infof(ctx, "stat new entry %s %s", fullname, e)
 	}
 	if errors.Is(e.err, context.Canceled) {
 		return FileInfo{}, e.err
 	}
-	var err error
 	if dir != nil {
 		e, err = dir.store(ctx, filepath.Base(fullname), e)
 		if errors.Is(err, errRootSymlink) {
@@ -1846,6 +1848,12 @@ var errNotRegular = errors.New("unexpected filetype not regular")
 
 func (e *entry) init(ctx context.Context, fname string, executables map[string]bool, osfs *osfs.OSFS) {
 	fi, err := osfs.Lstat(ctx, fname)
+	e.initFromLstat(ctx, fname, fi, err, executables, osfs)
+}
+
+// initFromLstat initializes e as init does, from fi and err, what lstat
+// returned for fname.
+func (e *entry) initFromLstat(ctx context.Context, fname string, fi fs.FileInfo, err error, executables map[string]bool, osfs *osfs.OSFS) {
 	if errors.Is(err, fs.ErrNotExist) {
 		if log.V(1) {
 			clog.Infof(ctx, "not exist %s", fname)
@@ -2034,7 +2042,7 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []stri
 			}
 			wg.Go(func() {
 				// update entry in e.directory.
-				_, err := hfs.stat(ctx, dname, name, false)
+				_, err := hfs.StatMtime(ctx, dname, name)
 				if err != nil {
 					clog.Warningf(ctx, "updateDir stat %s: %v", name, err)
 				}
@@ -2053,7 +2061,7 @@ func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []stri
 				continue
 			}
 			// update entry in e.directory.
-			_, err := hfs.stat(ctx, dname, name, false)
+			_, err := hfs.StatMtime(ctx, dname, name)
 			if err != nil {
 				clog.Warningf(ctx, "updateDir stat %s: %v", name, err)
 			}
@@ -2788,28 +2796,7 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		}
 	}
 	// TODO: store newDent.err=fs.ErrNotExist when notExistEntry and err=fs.ErrNotExist?
-	var dent *entry
-	for {
-		dent = newDent
-		v, loaded := d.m.LoadOrStore(elem, dent)
-		if !loaded {
-			break
-		}
-		dent = v.(*entry)
-		if dent != nil && dent.err != nil {
-			// A concurrent lstat may have cached an ErrNotExist
-			// here (e.g. one filegroup evaluates a missing
-			// 'sysroot', while another concurrently evaluates
-			// 'sysroot/usr/lib'). We need to upgrade it to a
-			// virtual directory to hold nested entries.
-			if d.m.CompareAndSwap(elem, dent, newDent) {
-				dent = newDent
-				break
-			}
-			continue
-		}
-		break
-	}
+	dent := d.storeFoundDir(elem, newDent)
 	var target string
 	if dent != nil {
 		target = dent.target
@@ -2830,6 +2817,48 @@ func storeNextDir(ctx context.Context, d *directory, pe pathElements, elem strin
 		return nil, "", false
 	}
 	return d, target, false
+}
+
+// storeFoundDir stores newDent, the entry of the directory elem found on
+// the disk, in d and returns the entry stored for elem. When another
+// store has put an entry for elem in d in the meantime, it returns that
+// entry, unless the entry has an error, which newDent replaces.
+func (d *directory) storeFoundDir(elem string, newDent *entry) *entry {
+	for {
+		v, loaded := d.m.LoadOrStore(elem, newDent)
+		if !loaded {
+			return newDent
+		}
+		dent := v.(*entry)
+		if dent == nil || dent.err == nil {
+			return dent
+		}
+		// A concurrent lstat may have cached an ErrNotExist
+		// here (e.g. one filegroup evaluates a missing
+		// 'sysroot', while another concurrently evaluates
+		// 'sysroot/usr/lib'). We need to upgrade it to a
+		// virtual directory to hold nested entries.
+		if d.m.CompareAndSwap(elem, dent, newDent) {
+			return newDent
+		}
+	}
+}
+
+// storePlainDir stores the plain directory name from fi, what lstat
+// returned for it, as storeNextDir stores a directory it finds on the
+// disk: in the directory above name when that is in memory, and through
+// store otherwise, which stores the directories above name first.
+func (d *directory) storePlainDir(ctx context.Context, name string, fi fs.FileInfo) error {
+	e, ok := newPlainDirEntry(fi)
+	if !ok {
+		return &fs.PathError{Op: "store dir", Path: name, Err: syscall.ENOTDIR}
+	}
+	if _, parent, _, _ := d.lookupEntry(ctx, name); parent != nil {
+		parent.storeFoundDir(filepath.Base(name), e)
+		return nil
+	}
+	_, err := d.store(ctx, name, e)
+	return err
 }
 
 // newPlainDirEntry returns the entry of a directory that contains stored

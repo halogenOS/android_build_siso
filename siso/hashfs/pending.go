@@ -274,7 +274,7 @@ func (p *pendingEntries) checkOnWorkerPool(ctx context.Context, unchecked []*ent
 		}
 		defer p.lookup.release(ctx, dir, nil)
 		p.checkAbove(ctx, dir)
-		p.checkWithLstat(ctx, es, func(ctx context.Context) (fs.FileInfo, error) {
+		p.checkWithLstat(ctx, es, func(ctx context.Context, es *entryState) (fs.FileInfo, error) {
 			return p.lookup.lstat(ctx, dir, es)
 		})
 		return nil
@@ -320,29 +320,44 @@ func (p *pendingEntries) relativeDir(es *entryState) (*checkedDir, bool) {
 	return dir, ok
 }
 
+// checkName checks the entry for name, if the state has one, against the
+// disk by full path and stores it, once.
 func (p *pendingEntries) checkName(ctx context.Context, name string) {
+	p.checkNameWithLstat(ctx, name, p.lstatByFullPath)
+}
+
+// checkNameWithLstat checks the entry for name, if the state has one,
+// against what lstat returns for it and stores it, once.
+func (p *pendingEntries) checkNameWithLstat(ctx context.Context, name string, lstat func(context.Context, *entryState) (fs.FileInfo, error)) {
+	if p.remaining() == 0 {
+		return
+	}
 	if es, ok := p.byName[name]; ok {
-		p.check(ctx, es)
+		p.checkWithLstat(ctx, es, lstat)
 	}
 }
 
-// check checks es against the disk by its full path and stores it, once.
+// check checks es against the disk by full path and stores it, once.
 func (p *pendingEntries) check(ctx context.Context, es *entryState) {
-	p.checkWithLstat(ctx, es, func(ctx context.Context) (fs.FileInfo, error) {
-		return p.initial.fsm.FileInfo(ctx, es.ent)
-	})
+	p.checkWithLstat(ctx, es, p.lstatByFullPath)
+}
+
+// lstatByFullPath returns what lstat returns for the file of es, looked up
+// by full path.
+func (p *pendingEntries) lstatByFullPath(ctx context.Context, es *entryState) (fs.FileInfo, error) {
+	return p.initial.fsm.FileInfo(ctx, es.ent)
 }
 
 // checkWithLstat checks es against what lstat returns for it and stores
 // it, once. A second caller waits until the first is done. The check runs
 // without the cancellation of ctx, so a cancelled caller does not set the
 // result for every later one.
-func (p *pendingEntries) checkWithLstat(ctx context.Context, es *entryState, lstat func(context.Context) (fs.FileInfo, error)) {
+func (p *pendingEntries) checkWithLstat(ctx context.Context, es *entryState, lstat func(context.Context, *entryState) (fs.FileInfo, error)) {
 	es.check.Do(func() {
 		defer p.finish(es, &stageChecked)
 		ctx := context.WithoutCancel(ctx)
 		name := es.ent.Name
-		fi, err := lstat(ctx)
+		fi, err := lstat(ctx, es)
 		err = p.initial.updateEntry(ctx, es, fi, err)
 		if err != nil {
 			// Every lookup of name returns err, so the step that

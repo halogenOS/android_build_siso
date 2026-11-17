@@ -550,7 +550,7 @@ func (ies *initialEntryStates) updateFromDisk(ctx context.Context) ([]string, []
 	if err != nil {
 		return nil, nil, err
 	}
-	clog.Infof(ctx, "update from disk %s: checks=%d dirs=%d, checked by full path after a failed open: dirs=%d entries=%d", time.Since(started), len(checks), len(check.dirs.list), check.lookup.fallbacks.dirs.Load(), check.lookup.fallbacks.entries.Load())
+	clog.Infof(ctx, "update from disk %s: checks=%d dirs=%d, checked by full path after a failed open: dirs=%d entries=%d", time.Since(started), len(checks), len(check.dirs.list), check.lookup.fallbacks.dirs.Load(), check.lookup.fallbacks.names.Load())
 	clog.Infof(ctx, "update from disk workers=%d", workers)
 	return namesWhere(ies.entries(), isGenerated), namesWhere(ies.entries(), isTainted), nil
 
@@ -906,20 +906,23 @@ func (ies *initialEntryStates) storeDirs(ctx context.Context, hfs *HashFS) error
 	for i := range ies.alloc {
 		es := &ies.alloc[i]
 		if es.ftype == "dir" {
-			levels.add(storedDir{name: es.ent.Name, e: &es.e})
+			levels.add(storedDir{name: es.ent.Name, store: func(ctx context.Context) error {
+				_, err := hfs.directory.store(ctx, es.ent.Name, &es.e)
+				return err
+			}})
 		}
 	}
 	for _, d := range ies.dirs.plainDirs(ies.alloc) {
-		if e, ok := newPlainDirEntry(d.info); ok {
-			levels.add(storedDir{name: d.name, e: e})
-		}
+		levels.add(storedDir{name: d.name, store: func(ctx context.Context) error {
+			return hfs.directory.storePlainDir(ctx, d.name, d.info)
+		}})
 	}
 	for _, level := range levels {
 		eg, gctx := errgroup.WithContext(ctx)
 		eg.SetLimit(runtimex.NumCPU())
 		for _, d := range level {
 			eg.Go(func() error {
-				_, err := hfs.directory.store(gctx, d.name, d.e)
+				err := d.store(gctx)
 				if err != nil {
 					return fmt.Errorf("failed to store dir %q: %w", d.name, err)
 				}
@@ -1035,7 +1038,7 @@ func (hfs *HashFS) setState(ctx context.Context, state *pb.State, afterSet func(
 		clog.Infof(ctx, "no build targets")
 	}
 	hfs.preparedRun = preparedRunFromProto(state.GetBuildTargets().GetRun())
-	var fsm FileInfoer = osfsInfoer{}
+	var fsm FileInfoer = hfs.diskInfoer()
 	if hfs.opt.FSMonitor != nil && state.LastChecked != "" {
 		f, err := hfs.opt.FSMonitor.Scan(ctx, state.LastChecked)
 		if err != nil {

@@ -14,7 +14,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"go.chromium.org/build/siso/runtimex"
+	"go.chromium.org/build/siso/hashfs/osfs"
 )
 
 var _ dirInfoer = osfsInfoer{}
@@ -23,28 +23,42 @@ var _ dirInfoer = osfsInfoer{}
 // without opening the directory for reading. With O_NOFOLLOW, a symlink
 // to a directory fails with ENOTDIR, so the store records it as a
 // symlink.
-func (osfsInfoer) openDir(ctx context.Context, name string) (dirInfo, error) {
+func (i osfsInfoer) openDir(ctx context.Context, name string) (dirInfo, error) {
+	return openPathDir(ctx, i.ofs, unix.AT_FDCWD, name, name)
+}
+
+// openDir opens the directory name in d as osfsInfoer.openDir does, with
+// one lookup of name relative to d.
+func (d *pathDir) openDir(ctx context.Context, name string) (dirInfo, error) {
+	return openPathDir(ctx, d.ofs, d.fd, name, filepath.Join(d.name, name))
+}
+
+// openPathDir opens the directory name, relative to the directory dirfd,
+// whose path is fullname. ofs counts the open and the lookups in the
+// directory.
+func openPathDir(ctx context.Context, ofs *osfs.OSFS, dirfd int, name, fullname string) (dirInfo, error) {
 	var fd int
-	err := callOnBlockingThread(ctx, func() error {
+	err := callOnBlockingThread(ctx, ofs, fullname, func() error {
 		var err error
-		fd, err = unix.Open(name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		fd, err = unix.Openat(dirfd, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		return err
 	})
 	if err != nil {
-		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+		return nil, &fs.PathError{Op: "open", Path: fullname, Err: err}
 	}
-	return &pathDir{name: name, fd: fd}, nil
+	return &pathDir{name: fullname, fd: fd, ofs: ofs}, nil
 }
 
 // pathDir is a directory opened with O_PATH.
 type pathDir struct {
 	name string
 	fd   int
+	ofs  *osfs.OSFS
 }
 
 func (d *pathDir) info(ctx context.Context) (fs.FileInfo, error) {
 	st := &syscall.Stat_t{}
-	err := callOnBlockingThread(ctx, func() error {
+	err := callOnBlockingThread(ctx, d.ofs, d.name, func() error {
 		return unix.Fstat(d.fd, asUnixStat(st))
 	})
 	if err != nil {
@@ -58,7 +72,7 @@ func (d *pathDir) info(ctx context.Context) (fs.FileInfo, error) {
 // path.
 func (d *pathDir) lstat(ctx context.Context, name string) (fs.FileInfo, error) {
 	st := &syscall.Stat_t{}
-	err := callOnBlockingThread(ctx, func() error {
+	err := callOnBlockingThread(ctx, d.ofs, filepath.Join(d.name, name), func() error {
 		return unix.Fstatat(d.fd, name, asUnixStat(st), unix.AT_SYMLINK_NOFOLLOW)
 	})
 	if err != nil {
@@ -86,11 +100,12 @@ func asUnixStat(st *syscall.Stat_t) *unix.Stat_t {
 	return (*unix.Stat_t)(unsafe.Pointer(st))
 }
 
-// callOnBlockingThread calls do on a thread of the blocking thread share
-// in runtimex, as osfs does for os.Lstat, and calls do again while it
-// fails with EINTR, as os.Lstat does.
-func callOnBlockingThread(ctx context.Context, do func() error) error {
-	return runtimex.CallOnBlockingThread(ctx, func() error {
+// callOnBlockingThread calls do, an operation on the file name, as ofs
+// calls os.Lstat: on a thread of the blocking thread share in runtimex,
+// counted in the metrics of ofs. It calls do again while it fails with
+// EINTR, as os.Lstat does.
+func callOnBlockingThread(ctx context.Context, ofs *osfs.OSFS, name string, do func() error) error {
+	return ofs.CallOp(ctx, name, func() error {
 		for {
 			err := do()
 			if !errors.Is(err, unix.EINTR) {

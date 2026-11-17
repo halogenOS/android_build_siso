@@ -33,6 +33,9 @@ type dirInfo interface {
 	info(ctx context.Context) (fs.FileInfo, error)
 	// lstat returns what os.Lstat returns for the name in the directory.
 	lstat(ctx context.Context, name string) (fs.FileInfo, error)
+	// openDir opens the directory name in the directory, as
+	// dirInfoer.openDir does.
+	openDir(ctx context.Context, name string) (dirInfo, error)
 	io.Closer
 }
 
@@ -110,9 +113,7 @@ func (g *checkedDirs) add(name string) *checkedDir {
 	if d, ok := g.byName[name]; ok {
 		return d
 	}
-	d := &checkedDir{name: name}
-	g.byName[name] = d
-	g.list = append(g.list, d)
+	d := g.addTop(name)
 	if parent := parentName(name); parent != name {
 		d.parent = g.add(parent)
 		d.parent.subdirs = append(d.parent.subdirs, d)
@@ -120,11 +121,21 @@ func (g *checkedDirs) add(name string) *checkedDir {
 	return d
 }
 
+// addTop adds the directory name without the directories above it, so
+// add stops at name and every directory added below it has a parent.
+func (g *checkedDirs) addTop(name string) *checkedDir {
+	d := &checkedDir{name: name}
+	g.byName[name] = d
+	g.list = append(g.list, d)
+	return d
+}
+
 // plainDirs returns the checked directories to store as plain
 // directories ahead of the entries in them: those with a stored entry
 // below them, apart from the root and from directories whose recorded
-// entry is stored. A directory whose info the check did not get is left
-// to the store, which looks it up itself.
+// entry is stored. A directory whose info the check did not get, or got
+// for something other than a directory, is left to the store, which looks
+// it up itself.
 func (g *checkedDirs) plainDirs(alloc []entryState) []*checkedDir {
 	aboveStored := make(map[*checkedDir]bool)
 	for i := range alloc {
@@ -139,7 +150,7 @@ func (g *checkedDirs) plainDirs(alloc []entryState) []*checkedDir {
 	var dirs []*checkedDir
 	for _, d := range g.list {
 		storedByEntry := d.recorded != nil && d.recorded.ftype == "dir"
-		if aboveStored[d] && d.parent != nil && !storedByEntry && d.info != nil {
+		if aboveStored[d] && d.parent != nil && !storedByEntry && d.info != nil && d.info.IsDir() {
 			dirs = append(dirs, d)
 		}
 	}
@@ -190,10 +201,10 @@ func (d *checkedDir) count(n int64) {
 }
 
 // dirFallbacks counts the directories that could not be opened and the
-// entries in them, which are checked by their full path.
+// lookups of names in them, which are made by full path.
 type dirFallbacks struct {
-	dirs    atomic.Int64
-	entries atomic.Int64
+	dirs  atomic.Int64
+	names atomic.Int64
 }
 
 // dirLookup looks names up relative to their open directory where fsm
@@ -205,6 +216,16 @@ type dirLookup struct {
 	// fsm looks a name up by its full path.
 	fsm       FileInfoer
 	fallbacks dirFallbacks
+	// inParent opens a directory that has a parent relative to the open
+	// parent, so a network file system looks up only the last part of
+	// the path. A directory without a parent opens by full path. Each
+	// directory with a parent counts as one lookup in the parent, which
+	// ends when the directory has no lookup left, so the parent is open
+	// whenever a directory below it opens.
+	inParent bool
+	// opened, when set, is called with each directory right after it
+	// opens, before any lookup in it.
+	opened func(ctx context.Context, d *checkedDir)
 }
 
 func newDirLookup(fsm FileInfoer) *dirLookup {
@@ -216,6 +237,8 @@ func newDirLookup(fsm FileInfoer) *dirLookup {
 }
 
 // open opens d for the lookups counted in it, unless it is open already.
+// With inParent, the directory above d opens first, and d fails to open
+// as that directory did when it cannot open.
 func (l *dirLookup) open(ctx context.Context, d *checkedDir) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -223,29 +246,56 @@ func (l *dirLookup) open(ctx context.Context, d *checkedDir) {
 		return
 	}
 	d.opened = true
-	d.dir, d.openErr = l.di.openDir(ctx, d.name)
+	if parent := d.parent; l.inParent && parent != nil {
+		l.open(ctx, parent)
+		if parent.dir == nil {
+			// The names in d are looked up as those in the parent.
+			d.openErr = parent.openErr
+			return
+		}
+		d.dir, d.openErr = parent.dir.openDir(ctx, filepath.Base(d.name))
+	} else {
+		d.dir, d.openErr = l.di.openDir(ctx, d.name)
+	}
 	if d.openErr != nil {
 		l.fallBack(ctx, d)
+		return
+	}
+	if l.opened != nil {
+		l.opened(ctx, d)
 	}
 }
 
 // lstat returns what os.Lstat returns for es, which lies in d, as a lookup
 // counted in d.
 func (l *dirLookup) lstat(ctx context.Context, d *checkedDir, es *entryState) (fs.FileInfo, error) {
+	return l.lstatIn(ctx, d, es.ent.Name, func(ctx context.Context) (fs.FileInfo, error) {
+		return l.fsm.FileInfo(ctx, es.ent)
+	})
+}
+
+// lstatIn returns what os.Lstat returns for the file name, which lies in
+// d, as a lookup counted in d: relative to d where it can, and from
+// byFullPath otherwise.
+func (l *dirLookup) lstatIn(ctx context.Context, d *checkedDir, name string, byFullPath func(context.Context) (fs.FileInfo, error)) (fs.FileInfo, error) {
+	if l.di == nil {
+		return byFullPath(ctx)
+	}
 	l.open(ctx, d)
 	switch {
 	case d.dir != nil:
-		return d.dir.lstat(ctx, filepath.Base(es.ent.Name))
+		return d.dir.lstat(ctx, filepath.Base(name))
 	case errors.Is(d.openErr, syscall.ENOENT):
 		// A directory that does not exist has no names in it.
-		return nil, &fs.PathError{Op: "lstat", Path: es.ent.Name, Err: syscall.ENOENT}
+		return nil, &fs.PathError{Op: "lstat", Path: name, Err: syscall.ENOENT}
 	default:
-		return l.fsm.FileInfo(ctx, es.ent)
+		l.fallbacks.names.Add(1)
+		return byFullPath(ctx)
 	}
 }
 
-// fallBack counts d as a directory whose entries are checked by their
-// full path, and logs why when the open failed for an unexpected reason.
+// fallBack counts d as a directory whose names are looked up by full
+// path, and logs why when the open failed for an unexpected reason.
 // ENOENT is expected for a directory that does not exist, and ENOTDIR for
 // a symlink to a directory and for a file.
 func (l *dirLookup) fallBack(ctx context.Context, d *checkedDir) {
@@ -253,14 +303,14 @@ func (l *dirLookup) fallBack(ctx context.Context, d *checkedDir) {
 		return
 	}
 	l.fallbacks.dirs.Add(1)
-	l.fallbacks.entries.Add(int64(len(d.entries)))
 	if !errors.Is(d.openErr, syscall.ENOTDIR) {
-		clog.Warningf(ctx, "check %d files in %s by full path: %v", len(d.entries), d.name, d.openErr)
+		clog.Warningf(ctx, "look up the names in %s by full path: %v", d.name, d.openErr)
 	}
 }
 
 // release ends one lookup counted in d. The last one closes d, after
-// beforeClose, when not nil, has read the open directory.
+// beforeClose, when not nil, has read the open directory. With inParent,
+// it then ends the lookup of d in the directory above.
 func (l *dirLookup) release(ctx context.Context, d *checkedDir, beforeClose func(dirInfo)) {
 	d.mu.Lock()
 	d.unchecked--
@@ -271,6 +321,9 @@ func (l *dirLookup) release(ctx context.Context, d *checkedDir, beforeClose func
 	dir := d.dir
 	d.opened, d.dir, d.openErr = false, nil, nil
 	d.mu.Unlock()
+	if l.inParent && d.parent != nil {
+		defer l.release(ctx, d.parent, nil)
+	}
 	if dir == nil {
 		return
 	}
@@ -334,10 +387,10 @@ func (c *dirCheck) finish(ctx context.Context, d *checkedDir) {
 // directories above them.
 type dirLevels [][]storedDir
 
-// storedDir is a directory to store, with the entry to store for it.
+// storedDir is a directory to store, and how to store it.
 type storedDir struct {
-	name string
-	e    *entry
+	name  string
+	store func(ctx context.Context) error
 }
 
 func (l *dirLevels) add(d storedDir) {
