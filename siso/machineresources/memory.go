@@ -151,11 +151,13 @@ var ErrNoMemoryLimit = errors.New("no cgroup containing this process limits its 
 var ErrInterrupted = errors.New("interrupted")
 
 // OpenMemoryEvents opens the memory.events files of the cgroups that
-// contain this process and limit its memory. The kernel changes such a file
-// each time the memory used in the cgroup reaches memory.high or
-// memory.max, so Wait returns when that happens. It returns ErrNoMemoryLimit when no
-// cgroup limits the memory.
-func (r *Reader) OpenMemoryEvents() (*MemoryEvents, error) {
+// contain this process and limit its memory, and the memory.events files at
+// extra, of cgroups whose memory.high this process sets. The kernel changes
+// such a file each time the memory used in the cgroup or in a cgroup below
+// it exceeds memory.high or memory.max, so Wait returns when that happens.
+// It returns ErrNoMemoryLimit when no cgroup limits the memory and extra is
+// empty.
+func (r *Reader) OpenMemoryEvents(extra ...string) (*MemoryEvents, error) {
 	var paths []string
 	for _, dir := range r.cgroupDirs {
 		limit, err := readCgroupLimit(dir)
@@ -166,6 +168,7 @@ func (r *Reader) OpenMemoryEvents() (*MemoryEvents, error) {
 			paths = append(paths, filepath.Join(dir, "memory.events"))
 		}
 	}
+	paths = append(paths, extra...)
 	if len(paths) == 0 {
 		return nil, ErrNoMemoryLimit
 	}

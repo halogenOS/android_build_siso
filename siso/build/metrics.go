@@ -123,6 +123,10 @@ type StepMetric struct {
 	// (namely execution semaphores like localSema, remoteSema, rewrapSema, etc)
 	//  is not included.
 	RunTime IntervalMetric `json:"run,omitempty"`
+	// FrozenTime is the part of RunTime in which siso froze the local
+	// process of the step, as the running steps did not fit in the free
+	// memory.
+	FrozenTime IntervalMetric `json:"frozen,omitempty"`
 	// QueueTime is the time it took until the worker could begin executing
 	// the action.
 	// TODO: set in reproxy mode too

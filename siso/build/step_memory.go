@@ -6,6 +6,7 @@ package build
 import (
 	"math"
 	"slices"
+	"time"
 
 	"go.chromium.org/build/siso/machineresources"
 	"go.chromium.org/build/siso/stepcgroup"
@@ -38,19 +39,26 @@ type slotStep struct {
 // memoryUse is the memory read at one moment.
 type memoryUse struct {
 	free machineresources.Bytes
-	// growth is the memory that the running steps may still take, as
+	// pool is the memory that the pool of the step cgroups uses, as
+	// memory.high of the pool counts it.
+	pool machineresources.Bytes
+	// growth is the memory that each running step may still take, as
 	// runningSteps.readUse returns it.
-	growth machineresources.Bytes
+	growth map[*runningStep]machineresources.Bytes
 	// used is the memory that the running steps use now, as
 	// runningSteps.readUse returns it.
 	used machineresources.Bytes
+	// reserved is the memory kept free for the running steps, as
+	// stepFreezer.freezeAndThawToFit sets it.
+	reserved machineresources.Bytes
 }
 
 // runningSteps are the local steps that run, in start order.
 type runningSteps struct {
 	steps []*runningStep
-	// expected is the sum of the CPUs expected for the steps.
-	expected expectedCPUs
+	// work is the sum of the CPUs expected for the steps that are not
+	// frozen, and the number of frozen steps.
+	work runningWork
 }
 
 // runningStep is a local step from the moment it starts until it ended.
@@ -61,6 +69,32 @@ type runningStep struct {
 	cgroup *stepcgroup.Cgroup
 	// cpus is the CPUs that the step was expected to use when it started.
 	cpus float64
+	// freeze is the freeze of the step, and nil while the step is not
+	// frozen.
+	freeze *stepFreeze
+	// frozenFor is the time that the step was frozen, summed over the
+	// freezes that ended.
+	frozenFor time.Duration
+}
+
+// stepFreeze is the freeze of a running step, from since until the step is
+// thawed or ends.
+type stepFreeze struct {
+	since time.Time
+	// thawFailed is whether the freezer could not thaw the step, and tries
+	// nothing more on it.
+	thawFailed bool
+}
+
+// frozen reports whether the step is frozen.
+func (s *runningStep) frozen() bool {
+	return s.freeze != nil
+}
+
+// thawable reports whether the step is frozen and the freezer may still
+// thaw it.
+func (s *runningStep) thawable() bool {
+	return s.frozen() && !s.freeze.thawFailed
 }
 
 // started adds step, which runs in cgroup and is expected to use cpus,
@@ -68,36 +102,109 @@ type runningStep struct {
 func (r *runningSteps) started(step slotStep, cgroup *stepcgroup.Cgroup, cpus float64) *runningStep {
 	s := &runningStep{step: step, cgroup: cgroup, cpus: cpus}
 	r.steps = append(r.steps, s)
-	r.expected.add(cpus)
+	r.work.add(cpus)
 	return s
 }
 
-// ended removes s, which started returned.
+// ended removes s, which started returned and which is not frozen.
 func (r *runningSteps) ended(s *runningStep) {
 	r.steps = slices.DeleteFunc(r.steps, func(other *runningStep) bool { return other == s })
-	r.expected.add(-s.cpus)
+	r.work.add(-s.cpus)
 }
 
-// readUse returns the memory that the running steps may still take, and
-// the memory they use now in the cgroups they run in. growth is the sum of
-// what each step may still take: the estimate set for it minus the memory
-// used now in its cgroup, and the whole estimate for a step without a
-// separate cgroup, as the memory it uses is not measured. A step past the
-// estimate set for it adds nothing to growth, so it does not hide the
-// memory that the other steps may still take. used counts only the steps
-// in separate cgroups.
-func (r *runningSteps) readUse(estimates *stepEstimates) (growth, used machineresources.Bytes, err error) {
+// startFreeze records that s, which is not frozen, is frozen from now on.
+func (r *runningSteps) startFreeze(s *runningStep) {
+	s.freeze = &stepFreeze{since: time.Now()}
+	r.work.freeze(s.cpus)
+}
+
+// endFreeze records that s, which is frozen, is no longer frozen, and adds
+// the time it was frozen to s.frozenFor.
+func (r *runningSteps) endFreeze(s *runningStep) {
+	s.frozenFor += time.Since(s.freeze.since)
+	s.freeze = nil
+	r.work.thaw(s.cpus)
+}
+
+// anyFrozen reports whether a running step is frozen.
+func (r *runningSteps) anyFrozen() bool {
+	return slices.ContainsFunc(r.steps, (*runningStep).frozen)
+}
+
+// oldestThawable returns the thawable step that started first, and nil when
+// no step is thawable.
+func (r *runningSteps) oldestThawable() *runningStep {
+	return r.first((*runningStep).thawable)
+}
+
+// oldestUnfrozen returns the step that started first of those that are not
+// frozen, and nil when every running step is frozen.
+func (r *runningSteps) oldestUnfrozen() *runningStep {
+	return r.first(func(s *runningStep) bool { return !s.frozen() })
+}
+
+// first returns the step that started first of those that match, and nil
+// when none matches.
+func (r *runningSteps) first(match func(*runningStep) bool) *runningStep {
+	if i := slices.IndexFunc(r.steps, match); i >= 0 {
+		return r.steps[i]
+	}
+	return nil
+}
+
+// newestFreezable returns the step that started last of the steps that run
+// in a separate cgroup and are not frozen, and nil when there is none or
+// when only one running step is not frozen.
+func (r *runningSteps) newestFreezable() *runningStep {
+	var newest *runningStep
+	unfrozen := 0
+	for _, s := range r.steps {
+		if s.frozen() {
+			continue
+		}
+		unfrozen++
+		if s.cgroup != nil {
+			newest = s
+		}
+	}
+	if unfrozen < 2 {
+		return nil
+	}
+	return newest
+}
+
+// unfrozenGrowth returns the sum of growth over the running steps that are
+// not frozen.
+func (r *runningSteps) unfrozenGrowth(growth map[*runningStep]machineresources.Bytes) machineresources.Bytes {
+	var sum machineresources.Bytes
+	for _, s := range r.steps {
+		if !s.frozen() {
+			sum += growth[s]
+		}
+	}
+	return sum
+}
+
+// readUse returns the memory that each running step may still take, and
+// the memory the steps use now in the cgroups they run in. A step may still
+// take the estimate set for it minus the memory used now in its cgroup, and
+// the whole estimate without a separate cgroup, as the memory it uses is
+// not measured. A step past the estimate set for it may take nothing more,
+// so in a sum it does not hide the memory that the other steps may still
+// take. used counts only the steps in separate cgroups.
+func (r *runningSteps) readUse(estimates *stepEstimates) (growth map[*runningStep]machineresources.Bytes, used machineresources.Bytes, err error) {
+	growth = make(map[*runningStep]machineresources.Bytes, len(r.steps))
 	for _, s := range r.steps {
 		estimate := estimates.estimate(s.step)
 		if s.cgroup == nil {
-			growth += estimate
+			growth[s] = estimate
 			continue
 		}
 		current, err := s.cgroup.Current()
 		if err != nil {
-			return 0, 0, err
+			return nil, 0, err
 		}
-		growth += estimate - min(estimate, current)
+		growth[s] = estimate - min(estimate, current)
 		used += current
 	}
 	return growth, used, nil
@@ -113,14 +220,15 @@ type memoryBudget struct {
 	hold    *memoryHold
 }
 
-// newMemoryBudget returns the budget for the memory read in now, less
-// notStarted, the estimates of the steps that got a slot and did not start
-// yet. It ends the hold when the held step needs more than the most memory
-// that can become free, as such a step runs only alone.
+// newMemoryBudget returns the budget for the memory read in now, less the
+// memory reserved in now for the running steps and notStarted, the
+// estimates of the steps that got a slot and did not start yet. It ends the
+// hold when the held step needs more than the most memory that can become
+// free, as such a step runs only alone.
 func newMemoryBudget(estimates *stepEstimates, hold *memoryHold, now memoryUse, notStarted machineresources.Bytes) memoryBudget {
 	b := memoryBudget{
 		estimates: estimates,
-		left:      now.free - min(now.free, now.growth+notStarted),
+		left:      now.free - min(now.free, now.reserved+notStarted),
 		ceiling:   now.free + now.used,
 		hold:      hold,
 	}

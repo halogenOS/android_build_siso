@@ -5,6 +5,7 @@ package build
 
 import (
 	"context"
+	"time"
 
 	"go.chromium.org/build/siso/machineresources"
 	"go.chromium.org/build/siso/o11y/clog"
@@ -87,6 +88,7 @@ func (t *slotTicket) start(ctx context.Context) *stepcgroup.Cgroup {
 	defer s.mu.Unlock()
 	t.endHold(ctx)
 	t.running = s.running.started(t.step, s.takeCgroup(ctx), s.estimates.cpu.estimate(t.step))
+	s.setLevelAfterStart(ctx)
 	return t.running.cgroup
 }
 
@@ -114,38 +116,52 @@ func (s *localSlotSizer) takeCgroup(ctx context.Context) *stepcgroup.Cgroup {
 }
 
 // finish marks that the step finished its run, which used cpu and returned
-// runErr, and saves the peak and the CPU time that it measured. It must be
-// called before the step releases the slot.
-func (t *slotTicket) finish(ctx context.Context, cpu *cpuUse, runErr error) {
+// runErr, and saves the peak and the CPU time that it measured. The CPU
+// time is saved over the run time without the time the step was frozen,
+// as a frozen step uses no CPU. finish returns the time the step was
+// frozen. It must be called before the step releases the slot.
+func (t *slotTicket) finish(ctx context.Context, cpu *cpuUse, runErr error) time.Duration {
 	s := t.sizer
-	measured := stepUsage{peak: t.readPeak(ctx), cpu: cpu}
+	measured := stepUsage{peak: t.readPeak(ctx)}
 	s.mu.Lock()
-	changed, ok := t.release(measured, runErr == nil)
+	frozen := t.release(ctx)
+	if cpu != nil {
+		measured.cpu = newCPUUse(cpu.cpuTime, cpu.runTime-frozen)
+	}
+	changed, ok := s.estimates.record(t.step, measured, runErr == nil)
 	s.mu.Unlock()
 	if ok {
 		s.usageFile.record(ctx, t.step.output, changed)
 	}
+	return frozen
 }
 
-// release puts back the cgroup that the step ran in, removes the step from
-// the running steps and sets the usage measured in a run that completed or
-// not. The slots are sized once the step has released the slot it held, as
-// localSlotSizer.slotReleased describes. It returns the parts of the usage
-// recorded for the step that changed, and false where none changed, as
-// stepRecords.record describes. s.mu must be held.
-func (t *slotTicket) release(measured stepUsage, completed bool) (stepUsage, bool) {
+// release puts back the cgroup that the step ran in, once the freezer could
+// thaw it, removes the step from the running steps, and returns the time
+// that the step was frozen. The slots are sized once the step has released
+// the slot it held, as localSlotSizer.slotReleased describes. s.mu must be
+// held.
+func (t *slotTicket) release(ctx context.Context) time.Duration {
 	s := t.sizer
-	if cgroup := t.running.cgroup; cgroup != nil {
-		s.cgroups.Put(cgroup)
+	running := t.running
+	// Only a build whose steps run in separate cgroups has a freezer and
+	// frozen steps.
+	var thawErr error
+	if running.frozen() {
+		thawErr = s.freezer.ended(ctx, running)
 	}
-	s.running.ended(t.running)
+	if thawErr != nil {
+		clog.Warningf(ctx, "local slots: the cgroup the step ran in is not reused: %v", thawErr)
+	} else if running.cgroup != nil {
+		s.cgroups.Put(running.cgroup)
+	}
+	s.running.ended(running)
 	t.running = nil
-	changed, ok := s.estimates.record(t.step, measured, completed)
 	if t.first {
 		s.gate.done(t.step.command)
 		t.first = false
 	}
-	return changed, ok
+	return running.frozenFor
 }
 
 // readPeak returns the most memory that the step used, and nil where it
