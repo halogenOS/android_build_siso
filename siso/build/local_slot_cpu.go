@@ -15,8 +15,8 @@ import (
 // the running steps at one moment.
 type slotSnapshot struct {
 	cpu machineresources.CPUSample
-	// held and expected are the slots held by the steps that are not frozen
-	// and the CPUs expected for those steps, each summed over time up to at.
+	// held and expected are the held slots and the CPUs expected for the
+	// running steps, each summed over time up to at.
 	held     time.Duration
 	expected time.Duration
 	at       time.Time
@@ -85,13 +85,13 @@ func (s *localSlotSizer) watchCPU(ctx context.Context, stop <-chan struct{}) {
 		// Waiting for s.mu would shift one of them.
 		cpu, err := s.reader.ReadCPU()
 		held := s.heldSlots()
-		expected, frozen, at := s.running.work.read()
+		expected, at := s.running.expected.read()
 		s.mu.Lock()
 		if err != nil {
 			s.cpuReadFailed(ctx, err)
 		} else {
 			s.cpuFailures.succeeded()
-			end := &slotSnapshot{cpu: cpu, held: held - frozen, expected: expected, at: at}
+			end := &slotSnapshot{cpu: cpu, held: held, expected: expected, at: at}
 			if last != nil {
 				s.fitToCPU(ctx, s.measureBetween(*last, *end))
 			}

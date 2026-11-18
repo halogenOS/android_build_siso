@@ -513,8 +513,8 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 	// pctx is parent context, that is used to check
 	// original context is canceled or not.
 	pctx := ctx
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	defer func() {
 		if cerr := context.Cause(pctx); err == nil && cerr != nil {
@@ -637,17 +637,8 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		clog.Infof(ctx, "limit %s -> %s=%d", k, name, pool.slots.Capacity())
 	}
 	if b.localSlotSizer != nil {
-		stuckSteps := b.localSlotSizer.start(ctx, sizedPools, recorded)
+		b.localSlotSizer.start(ctx, sizedPools, recorded)
 		defer b.localSlotSizer.stop(ctx)
-		// The build would wait forever for a frozen step that the sizer
-		// could neither thaw nor kill.
-		go func() {
-			select {
-			case err := <-stuckSteps:
-				cancel(err)
-			case <-ctx.Done():
-			}
-		}()
 	}
 	readAhead, readAheadErr := startInputReadAhead(ctx, b.path.ExecRoot)
 	if readAheadErr != nil {
@@ -784,7 +775,7 @@ loop:
 		ctx, done, err := b.stepSema.WaitAcquire(ctx)
 		if err != nil {
 			clog.Warningf(ctx, "wait acquire: %v", err)
-			cancel(nil)
+			cancel()
 			return err
 		}
 		dur := time.Since(t)
@@ -819,14 +810,14 @@ loop:
 			}
 			if shouldFail || stuck {
 				clog.Infof(ctx, "unable to proceed nerrs=%d numServs=%d hasReady=%t stuck=%t", b.failures.n, numServs, hasReady, stuck)
-				cancel(nil)
+				cancel()
 				break loop
 			}
 			continue
 		case <-ctx.Done():
 			clog.Infof(ctx, "context done")
 			done(context.Cause(ctx))
-			cancel(nil)
+			cancel()
 			b.plan.dump(ctx, b.graph)
 			return context.Cause(ctx)
 		}

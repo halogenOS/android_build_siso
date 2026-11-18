@@ -105,9 +105,10 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 			return err
 		}
 	}
-	var queueTime time.Time
+	queueTime := time.Now()
 	var dur time.Duration
-	run := func(ctx context.Context) error {
+	step.setPhase(phase.wait())
+	err = b.inputReadAhead.do(ctx, sema, ticket, waiting, step.weight, step.cmd.ExecRoot, step.cmd.AllInputs(), func(ctx context.Context) error {
 		if ticket != nil {
 			if cgroup := ticket.start(ctx); cgroup != nil {
 				step.cmd.Cgroup = cgroup.Dir()
@@ -128,18 +129,8 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		if step.cmd.Console {
 			b.progress.finishConsoleCmd()
 		}
-		result, cached := step.cmd.ActionResult()
-		var frozen time.Duration
-		if ticket != nil {
-			frozen, err = ticket.finish(ctx, readCPUUse(ctx, result), err)
-			if errors.Is(err, errKilledToFreeMemory) {
-				step.metrics.KilledRuns++
-				step.metrics.KilledTime += IntervalMetric(dur)
-				return err
-			}
-			step.metrics.FrozenTime = IntervalMetric(frozen)
-		}
 		step.metrics.IsLocal = true
+		result, cached := step.cmd.ActionResult()
 		if cached {
 			step.metrics.Cached = true
 		}
@@ -152,25 +143,16 @@ func (b *Builder) execLocal(ctx context.Context, step *Step) (retErr error) {
 		}
 		step.metrics.RunTime = IntervalMetric(time.Since(started))
 		step.metrics.done(ctx, step, b.start)
-		// The CPU time that the ticket saved is read back with the run time
-		// saved for the step, so both leave out the time the step was
-		// frozen.
+		// The run time is saved before the ticket saves the CPU time. The
+		// CPU time is read back with the run time saved for the step.
 		if err == nil {
-			runTime := dur - frozen
-			b.stepUsage.record(ctx, step.def.FirstOutput(), stepUsage{runTime: &runTime})
+			b.stepUsage.record(ctx, step.def.FirstOutput(), stepUsage{runTime: &dur})
+		}
+		if ticket != nil {
+			ticket.finish(ctx, readCPUUse(ctx, result), err)
 		}
 		return err
-	}
-	// A run that the freezer killed to free its memory counts as neither a
-	// result nor a failure. The step waits for a slot again and runs anew.
-	for {
-		queueTime = time.Now()
-		step.setPhase(phase.wait())
-		err = b.inputReadAhead.do(ctx, sema, ticket, waiting, step.weight, step.cmd.ExecRoot, step.cmd.AllInputs(), run)
-		if !errors.Is(err, errKilledToFreeMemory) {
-			break
-		}
-	}
+	})
 	if !errors.Is(err, context.Canceled) {
 		lerr := logLocalExec(ctx, step, dur)
 		if err == nil {

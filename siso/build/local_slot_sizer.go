@@ -41,11 +41,6 @@ import (
 // time of the steps are saved in a file read by the next build.
 // Where steps cannot run in separate cgroups, or the CPUs cannot be read,
 // the slots do not grow above the start count.
-//
-// While the running steps do not fit in the free memory, it freezes the
-// newest of them, and thaws them, oldest first, before any step gets a slot
-// again. Once only one step runs and it does not fit either, it kills the
-// newest frozen steps, which run again later, as stepFreezer describes.
 type localSlotSizer struct {
 	reader     *machineresources.Reader
 	most       int // the most local slots a build may reach
@@ -62,10 +57,7 @@ type localSlotSizer struct {
 	estimates stepRecords
 	gate      firstStepGate
 	running   runningSteps
-	// freezer freezes and thaws the running steps of the current build. It
-	// is nil exactly where cgroups is nil, as no step can be frozen then.
-	freezer *stepFreezer
-	hold    memoryHold
+	hold      memoryHold
 	// reading is the latest CPU reading, and nil before the first one or
 	// after two failed readings in a row.
 	reading *slotMeasurement
@@ -135,9 +127,8 @@ func newLocalSlotSizer(local *slotSemaphore, sizing LocalSizing, usageFile *Step
 }
 
 // start starts sizing the local slots and pools for one build, starting
-// from the usage in recorded. It returns the channel that receives the
-// error of a frozen step that can be neither thawed nor killed.
-func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool, recorded []recordedStep) <-chan error {
+// from the usage in recorded.
+func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool, recorded []recordedStep) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pools = pools
@@ -151,13 +142,6 @@ func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool, recorded 
 	s.estimates = newStepRecords(recorded)
 	s.gate = newFirstStepGate()
 	s.running = runningSteps{}
-	stuck := make(chan error, 1)
-	s.freezer = nil
-	var poolEvents []string
-	if s.cgroups != nil {
-		s.freezer = newStepFreezer(ctx, &s.mu, s.cgroups, &s.running, stuck)
-		poolEvents = append(poolEvents, s.cgroups.MemoryEventsPath())
-	}
 	s.hold = memoryHold{}
 	s.reading = nil
 	s.roomLeft = true
@@ -176,7 +160,7 @@ func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool, recorded 
 	s.watching.Go(func() {
 		s.watchCPU(ctx, stopCPU)
 	})
-	events, err := s.reader.OpenMemoryEvents(poolEvents...)
+	events, err := s.reader.OpenMemoryEvents()
 	switch {
 	case errors.Is(err, machineresources.ErrNoMemoryLimit):
 	case err != nil:
@@ -188,15 +172,10 @@ func (s *localSlotSizer) start(ctx context.Context, pools []sizedPool, recorded 
 		})
 	}
 	clog.Infof(ctx, "local slots start at %d, sized up to %d from %.1f CPUs and the free memory", s.initial, s.most, s.reader.CPUs())
-	return stuck
 }
 
-// stop stops sizing, thaws every frozen step and returns the reserved
-// threads.
+// stop stops sizing and returns the reserved threads.
 func (s *localSlotSizer) stop(ctx context.Context) {
-	if s.freezer != nil {
-		s.freezer.stop(ctx)
-	}
 	close(s.stopCPU)
 	if s.events != nil {
 		if err := s.events.Interrupt(); err != nil {
@@ -225,7 +204,7 @@ func (s *localSlotSizer) stop(ctx context.Context) {
 		if err := s.cgroups.Close(); err != nil {
 			clog.Warningf(ctx, "local slots: could not remove the cgroups of the steps: %v", err)
 		}
-		s.cgroups, s.freezer = nil, nil
+		s.cgroups = nil
 	}
 }
 
@@ -325,24 +304,18 @@ func (s *localSlotSizer) sizeOnRequest(ctx context.Context, requests <-chan stru
 	}
 }
 
-// sizeSlots fits the running steps to the free memory, as
-// stepFreezer.freezeAndThawToFit describes, and then sets the capacities of
-// the semaphores to the slots in use and adds slots for the waiting steps
-// that fit in the free memory while CPUs are left, at most up to the
-// ceiling. While no command has an estimate, and where steps cannot run in
-// separate cgroups, no capacity grows above the start count. After a failed
-// memory reading, the capacities are left at the slots in use. Whatever was
-// read, each semaphore without a slot in use then gets one, as keepProgress
-// describes, except while a step is frozen.
+// sizeSlots sets the capacities of the semaphores to the slots in use and
+// adds slots for the waiting steps that fit in the free memory while CPUs
+// are left, at most up to the ceiling. While no command has an estimate,
+// and where steps cannot run in separate cgroups, no capacity grows above
+// the start count. After a failed memory reading, the capacities are left
+// at the slots in use. Whatever was read, each semaphore without a slot in
+// use then gets one, as keepProgress describes.
 func (s *localSlotSizer) sizeSlots(ctx context.Context) {
 	previous := s.local.Capacity()
 	held := s.hold.held
-	now, err := s.readMemory()
-	if now != nil {
-		fitted := s.freezer.freezeAndThawToFit(ctx, *now)
-		now = &fitted
-	}
 	r := s.limitToHeld()
+	now, err := s.readMemory()
 	budget, measured := memoryBudget{}, false
 	if err != nil {
 		s.memoryReadFailed(ctx, err)
@@ -358,8 +331,6 @@ func (s *localSlotSizer) sizeSlots(ctx context.Context) {
 	ceiling := s.ceiling()
 	switch capacity := s.local.Capacity(); {
 	case capacity == previous:
-	// The freeze and thaw lines show why the slots changed.
-	case s.running.anyFrozen():
 	case err != nil:
 		clog.Infof(ctx, "local slots %d -> %d of %d, as the free memory could not be read", previous, capacity, ceiling)
 	case measured:
@@ -408,12 +379,8 @@ func (s *localSlotSizer) addSlotsForMemory(r *resizing, now *memoryUse) (memoryB
 // memoryReadFailed leaves r at the slots in use after a failed memory
 // reading, for as long as the readings fail: without the free memory, no
 // step starts beyond the one each idle semaphore gets to keep the build
-// going, and the freezer thaws a frozen step only when every other running
-// step is frozen, as stepFreezer.thawIfAlone describes. It logs the first
-// failure in a row. Only a build whose steps run in separate cgroups reads
-// the memory, so it has a freezer.
+// going. It logs the first failure in a row.
 func (s *localSlotSizer) memoryReadFailed(ctx context.Context, err error) {
-	s.freezer.thawIfAlone(ctx)
 	if !s.memoryFailures.failed() {
 		clog.Warningf(ctx, "local slots stay at the slots in use until the free memory can be read: %v", err)
 	}
@@ -421,9 +388,9 @@ func (s *localSlotSizer) memoryReadFailed(ctx context.Context, err error) {
 
 // budget returns the free memory left for the steps that get a slot next,
 // and false while no command has an estimate. held are the tickets for the
-// steps that got the slots in use. The memory reserved in now for the
-// running steps is subtracted from the free memory. Each step that got a
-// slot and did not start yet is subtracted at the estimate set for it.
+// steps that got the slots in use. The memory that the running steps may
+// still take is subtracted from the free memory. Each step that got a slot
+// and did not start yet is subtracted at the estimate set for it.
 func (s *localSlotSizer) budget(now memoryUse, held []*slotTicket) (memoryBudget, bool) {
 	if s.estimates.memory.largest == 0 {
 		return memoryBudget{}, false
@@ -447,15 +414,11 @@ func (s *localSlotSizer) readMemory() (*memoryUse, error) {
 	if err != nil {
 		return nil, err
 	}
-	pool, err := s.cgroups.Current()
+	growth, used, err := s.running.readUse(&s.estimates.memory)
 	if err != nil {
 		return nil, err
 	}
-	steps, err := s.running.readUse(&s.estimates.memory)
-	if err != nil {
-		return nil, err
-	}
-	return &memoryUse{free: free, pool: pool, stepsMemory: steps}, nil
+	return &memoryUse{free: free, growth: growth, used: used}, nil
 }
 
 // limitToHeld limits the capacity of the local semaphore and of each pool
@@ -471,16 +434,11 @@ func (s *localSlotSizer) limitToHeld() resizing {
 	return r
 }
 
-// ceiling returns the most local slots that sizeSlots can grant: none
-// while a step is frozen, so the sizer thaws the frozen steps before any
-// step gets a slot, the most a build may reach where the CPUs are read, the
-// memory used by each step is measured and a command has an estimate, and
-// the start count otherwise, as addSlotsForMemory and cpuRoom describe.
-// s.mu must be held.
+// ceiling returns the most local slots that sizeSlots can grant: the most
+// a build may reach where the CPUs are read, the memory used by each step
+// is measured and a command has an estimate, and the start count otherwise,
+// as addSlotsForMemory and cpuRoom describe. s.mu must be held.
 func (s *localSlotSizer) ceiling() int {
-	if s.running.anyFrozen() {
-		return 0
-	}
 	if s.reading != nil && s.cgroups != nil && s.estimates.memory.largest != 0 {
 		return s.most
 	}

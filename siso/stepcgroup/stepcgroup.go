@@ -3,7 +3,7 @@
 
 // Package stepcgroup runs local steps in separate cgroup v2 cgroups, so the
 // memory that each step uses can be read while it runs and after it
-// finished, and each step can be frozen while memory runs short.
+// finished.
 package stepcgroup
 
 import (
@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 
 	"go.chromium.org/build/siso/machineresources"
 )
@@ -33,31 +32,13 @@ const controller = "memory"
 const poolDirPrefix = "siso-"
 
 // Pool is the set of cgroups that steps run in. A cgroup is used by one
-// step at a time and used again by later steps until Kill kills its
-// processes.
+// step at a time and used again by later steps.
 type Pool struct {
 	dir string // contains the cgroups of the pool
-	// current is memory.current of the pool, open for as long as the pool
-	// exists.
-	current *os.File
-	// high is memory.high of the pool, open for as long as the pool exists,
-	// with O_NONBLOCK: the kernel then does not reclaim memory in the writer
-	// when the steps already use more than the value written, so the sizer
-	// does not reclaim memory while it has its lock. A kernel without that
-	// option reclaims in the writer.
-	// https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files,
-	// checked 2026-11-05.
-	high *os.File
-	// killErr is why Kill cannot work on the cgroups of the pool, and nil
-	// where it can.
-	killErr error
 
 	mu   sync.Mutex
 	all  []*Cgroup
 	free []*Cgroup
-	// level is the value of memory.high, and nil for max, which a new
-	// cgroup starts with.
-	level *machineresources.Bytes
 }
 
 // Root is a cgroup that systemd delegated to this process. It contains
@@ -85,25 +66,7 @@ func (r *Root) OpenPool() (*Pool, error) {
 	if err := enableController(dir); err != nil {
 		return nil, errors.Join(err, os.Remove(dir))
 	}
-	current, err := os.Open(filepath.Join(dir, "memory.current"))
-	if err != nil {
-		return nil, errors.Join(err, os.Remove(dir))
-	}
-	high, err := os.OpenFile(filepath.Join(dir, "memory.high"), os.O_WRONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, errors.Join(err, current.Close(), os.Remove(dir))
-	}
-	var killErr error
-	if _, err := os.Stat(filepath.Join(dir, "cgroup.kill")); err != nil {
-		killErr = fmt.Errorf("the kernel cannot kill the processes of a cgroup: %w", err)
-	}
-	return &Pool{dir: dir, current: current, high: high, killErr: killErr}, nil
-}
-
-// CheckKill returns nil where Kill works on the cgroups of the pool, and why
-// it does not otherwise. A kernel before Linux 5.14 has no cgroup.kill.
-func (p *Pool) CheckKill() error {
-	return p.killErr
+	return &Pool{dir: dir}, nil
 }
 
 // enableController enables the controller for the cgroups below dir.
@@ -136,85 +99,11 @@ func (p *Pool) Take() (*Cgroup, error) {
 	return c, nil
 }
 
-// Put returns a cgroup that its step no longer uses. Take never returns a
-// cgroup again once Kill killed its processes, and Close removes it.
+// Put returns a cgroup that its step no longer uses.
 func (p *Pool) Put(c *Cgroup) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !c.killed {
-		p.free = append(p.free, c)
-	}
-}
-
-// Kill kills every process in cgroup c of the pool with SIGKILL, also while
-// c is frozen.
-// https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files,
-// checked 2026-11-05.
-// Linux 6.18 also kills every process started in c after the kill, at its
-// start, so Take does not return c again.
-func (p *Pool) Kill(c *Cgroup) error {
-	path := filepath.Join(c.dir, "cgroup.kill")
-	if err := os.WriteFile(path, []byte("1"), 0); err != nil {
-		return fmt.Errorf("could not kill the processes in cgroup %s: %w", c.dir, err)
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	c.killed = true
-	return nil
-}
-
-// MemoryEventsPath returns the path of memory.events of the pool, which the
-// kernel changes when the memory used by the steps exceeds the level that
-// SetMemoryHigh sets.
-func (p *Pool) MemoryEventsPath() string {
-	return filepath.Join(p.dir, "memory.events")
-}
-
-// Current returns the memory that the steps in the pool use now, in the
-// measure of memory.high.
-func (p *Pool) Current() (machineresources.Bytes, error) {
-	return readBytes(p.current)
-}
-
-// SetMemoryHigh sets memory.high of the pool to level, and to max where
-// level is nil. Once the steps use more than level, the kernel sends a
-// memory event in memory.events of the pool, throttles the steps, and
-// reclaims page cache in the pool for as long as the pool uses more than
-// that. It writes nothing when memory.high already has that value. After a
-// failed write, memory.high has the value from before, which MemoryHigh
-// returns.
-func (p *Pool) SetMemoryHigh(level *machineresources.Bytes) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if sameLevel(level, p.level) {
-		return nil
-	}
-	value := "max"
-	if level != nil {
-		value = strconv.FormatUint(uint64(*level), 10)
-	}
-	if _, err := p.high.WriteAt([]byte(value), 0); err != nil {
-		return fmt.Errorf("could not set %s to %s: %w", p.high.Name(), value, err)
-	}
-	p.level = level
-	return nil
-}
-
-// MemoryHigh returns the value of memory.high of the pool that
-// SetMemoryHigh set, and nil for max.
-func (p *Pool) MemoryHigh() *machineresources.Bytes {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.level
-}
-
-// sameLevel reports whether a and b are the same value of memory.high, nil
-// for max.
-func sameLevel(a, b *machineresources.Bytes) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
+	p.free = append(p.free, c)
 }
 
 // Close removes the cgroups of the pool. No step may run in them. A cgroup
@@ -226,7 +115,7 @@ func (p *Pool) Close() error {
 	for _, c := range p.all {
 		errs = append(errs, c.close())
 	}
-	errs = append(errs, p.current.Close(), p.high.Close(), os.Remove(p.dir))
+	errs = append(errs, os.Remove(p.dir))
 	p.all, p.free = nil, nil
 	return errors.Join(errs...)
 }
@@ -241,9 +130,6 @@ type Cgroup struct {
 	peak *os.File
 	// current is memory.current, open for as long as the cgroup exists.
 	current *os.File
-	// killed is whether Pool.Kill killed the processes of the cgroup.
-	// Pool.mu protects it.
-	killed bool
 }
 
 func newCgroup(dir string) (*Cgroup, error) {
@@ -281,38 +167,6 @@ func (c *Cgroup) Peak() (machineresources.Bytes, error) {
 // Peak, so page cache included.
 func (c *Cgroup) Current() (machineresources.Bytes, error) {
 	return readBytes(c.current)
-}
-
-// MemoryFreedByKill returns the memory that Kill frees once the processes
-// in the cgroup exited, as machineresources.ReadMemoryFreedByKill describes.
-func (c *Cgroup) MemoryFreedByKill() (machineresources.Bytes, error) {
-	return machineresources.ReadMemoryFreedByKill(c.dir)
-}
-
-// Freeze stops the processes in the cgroup until Thaw. They still use
-// memory while frozen. The kernel stops them after Freeze returns. A fatal
-// signal still kills them.
-// https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files,
-// checked 2026-11-05.
-func (c *Cgroup) Freeze() error {
-	return c.setFrozen(true)
-}
-
-// Thaw lets the processes in the cgroup run again after Freeze.
-func (c *Cgroup) Thaw() error {
-	return c.setFrozen(false)
-}
-
-func (c *Cgroup) setFrozen(frozen bool) error {
-	path := filepath.Join(c.dir, "cgroup.freeze")
-	action, value := "thaw", "0"
-	if frozen {
-		action, value = "freeze", "1"
-	}
-	if err := os.WriteFile(path, []byte(value), 0); err != nil {
-		return fmt.Errorf("could not %s cgroup %s: %w", action, c.dir, err)
-	}
-	return nil
 }
 
 // readBytes reads the number of bytes in the open cgroup file f. The kernel

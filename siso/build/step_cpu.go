@@ -100,49 +100,26 @@ func (e *cpuEstimates) estimate(step slotStep) float64 {
 	return e.unrecorded
 }
 
-// runningWork is the sum of the CPUs expected for the running steps that
-// are not frozen, and the number of frozen steps, each over time. A frozen
-// step uses a slot without doing work. It has a lock of its own, so that
-// watchCPU reads it together with the CPU time and the semaphore, without
-// waiting for the sizer.
-type runningWork struct {
-	mu       sync.Mutex
-	expected semaphore.OverTime[float64]
-	frozen   semaphore.OverTime[int]
+// expectedCPUs is the sum of the CPUs expected for the running steps,
+// over time. It has a lock of its own, so that watchCPU reads it together
+// with the CPU time and the semaphore, without waiting for the sizer.
+type expectedCPUs struct {
+	mu  sync.Mutex
+	sum semaphore.OverTime[float64]
 }
 
 // add adds cpus to the sum now. A step that ends adds the negative of the
 // CPUs it added.
-func (w *runningWork) add(cpus float64) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.expected.Add(cpus, time.Now())
+func (e *expectedCPUs) add(cpus float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.sum.Add(cpus, time.Now())
 }
 
-// freeze moves a step expected to use cpus from the running steps to the
-// frozen steps now.
-func (w *runningWork) freeze(cpus float64) {
-	w.moveFrozen(1, -cpus)
-}
-
-// thaw moves a step expected to use cpus from the frozen steps back to the
-// running steps now.
-func (w *runningWork) thaw(cpus float64) {
-	w.moveFrozen(-1, cpus)
-}
-
-func (w *runningWork) moveFrozen(steps int, cpus float64) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+// read returns the sum over time up to now, and now.
+func (e *expectedCPUs) read() (time.Duration, time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	now := time.Now()
-	w.frozen.Add(steps, now)
-	w.expected.Add(cpus, now)
-}
-
-// read returns the sums over time up to now, and now.
-func (w *runningWork) read() (expected, frozen time.Duration, at time.Time) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	now := time.Now()
-	return w.expected.Total(now), w.frozen.Total(now), now
+	return e.sum.Total(now), now
 }
