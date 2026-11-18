@@ -28,6 +28,8 @@ type relocatedPathFile struct {
 	// reader is the target through which the walk scheduled the first
 	// step that lists the file, for messages.
 	reader string
+	// roots are the path roots listed by the steps that list the file.
+	roots pathRoots
 	// base describes the file of the base build that content was read
 	// from.
 	base fs.FileInfo
@@ -48,6 +50,7 @@ func (d *deltaRun) addPathFiles(ctx context.Context, graph Graph) error {
 		if !st.inDelta {
 			continue
 		}
+		roots := newPathRoots(st.edge.StepDef)
 		for word := range strings.FieldsSeq(st.edge.StepDef.Binding(pathFilesBinding)) {
 			fname := d.path.MaybeFromWD(ctx, filepath.Clean(word))
 			index, ok := indexes[fname]
@@ -61,6 +64,7 @@ func (d *deltaRun) addPathFiles(ctx context.Context, graph Graph) error {
 				indexes[fname] = index
 				d.pathFiles = append(d.pathFiles, relocatedPathFile{fname: fname, reader: reader})
 			}
+			d.pathFiles[index].roots = d.pathFiles[index].roots.union(roots)
 			if !slices.Contains(st.pathFileIndexes, index) {
 				st.pathFileIndexes = append(st.pathFileIndexes, index)
 			}
@@ -111,7 +115,7 @@ func (d *deltaRun) relocatePathFile(file *relocatedPathFile) error {
 	if err != nil {
 		return fmt.Errorf("could not read %s: %w", src, err)
 	}
-	file.content, file.moved, err = relocateText(d.relocation, d.spellings, string(content), d.relocation.belongsToDelta)
+	file.content, file.moved, err = relocateText(d.relocation, d.spellings, file.roots, string(content), d.relocation.belongsToDelta)
 	return err
 }
 

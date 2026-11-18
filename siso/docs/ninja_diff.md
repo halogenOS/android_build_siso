@@ -46,6 +46,17 @@
       step reads it there. It fails when a step in the delta writes a listed
       file. Other builds ignore the variable.
 
+## Supports `path_roots` build statement variable
+
+  * **Ninja:** Doesn't have `path_roots`.
+  * **Siso:** A delta build reads `path_roots` as a space-separated list of
+      words that a build path may follow in the files listed in `path_files`,
+      such as the placeholder for a sandbox directory into which a tool copies
+      build files. In those files it also spells in the delta dir a path that
+      belongs to the delta and follows one of these words and a slash. For a
+      file that several build statements list, the words of all of them
+      apply. Other builds ignore the variable.
+
 ## Delta builds
 
   * **Ninja:** Doesn't have delta builds.

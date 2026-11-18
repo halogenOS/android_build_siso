@@ -159,12 +159,12 @@ func (d *deltaRun) relocateSteps(ctx context.Context, graph Graph) error {
 	forEachStat(len(inDelta), func(i int) {
 		st := inDelta[i]
 		def := st.edge.StepDef
-		command, movedByCommand, err := relocateText(d.relocation, d.spellings, def.Binding("command"), d.relocation.movesPath)
+		command, movedByCommand, err := relocateText(d.relocation, d.spellings, nil, def.Binding("command"), d.relocation.movesPath)
 		if err != nil {
 			errs[i] = fmt.Errorf("could not relocate the command of %s: %w", targetPath(ctx, graph, st.target), err)
 			return
 		}
-		rspfileContent, movedByRspfile, err := relocateText(d.relocation, d.spellings, def.Binding("rspfile_content"), d.relocation.movesPath)
+		rspfileContent, movedByRspfile, err := relocateText(d.relocation, d.spellings, nil, def.Binding("rspfile_content"), d.relocation.movesPath)
 		if err != nil {
 			errs[i] = fmt.Errorf("could not relocate the rspfile content of %s: %w", targetPath(ctx, graph, st.target), err)
 			return

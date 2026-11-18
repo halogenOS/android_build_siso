@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"iter"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.chromium.org/build/siso/hashfs"
@@ -164,10 +165,12 @@ func (r *Relocation) movesPath(fname string) bool {
 
 // relocateText returns s, a command, rspfile content or path file, with
 // the paths below the base dir for which moves reports true spelled in
-// the delta dir, and the paths that it moved. A path starts a word of s.
-// It fails when s contains a path that belongs to the delta inside a
-// longer word, where the path can't be told apart from the word.
-func relocateText(r *Relocation, spellings dirSpellings, s string, moves func(string) bool) (string, []string, error) {
+// the delta dir, and the paths that it moved. A path starts a word of s
+// or follows one of roots at the start of a word. Only a path file has
+// roots. It fails when s contains a path that belongs to the delta at
+// another place of a word, where the path can't be told apart from the
+// word.
+func relocateText(r *Relocation, spellings dirSpellings, roots pathRoots, s string, moves func(string) bool) (string, []string, error) {
 	type locatedPath struct {
 		namedPath
 		fname string
@@ -178,7 +181,7 @@ func relocateText(r *Relocation, spellings dirSpellings, s string, moves func(st
 		if !r.belowBaseDir(fname) {
 			continue
 		}
-		if !named.startsWord {
+		if named.prefix != "" && !roots.contain(named.prefix) {
 			if r.belongsToDelta(fname) {
 				return "", nil, fmt.Errorf("%s of the delta is part of the word %q, so it can't be moved to the delta dir", fname, named.word)
 			}
@@ -202,6 +205,45 @@ func relocateText(r *Relocation, spellings dirSpellings, s string, moves func(st
 	}
 	sb.WriteString(s[last:])
 	return sb.String(), moved, nil
+}
+
+// pathRootsBinding is the binding of a step that lists path roots,
+// separated by spaces: words that a build path may follow in the path
+// files listed by the step, such as the placeholder for a sandbox
+// directory into which a tool copies build files. A build path that
+// follows a path root and a slash at the start of a word is relocated like
+// a path that starts a word. Only delta builds read it.
+const pathRootsBinding = "path_roots"
+
+// pathRoots are the texts that may stand before a path in a word of a
+// path file: each path root with the slash that separates it from the
+// path.
+type pathRoots []string
+
+// newPathRoots returns the path roots that def lists.
+func newPathRoots(def StepDef) pathRoots {
+	var roots pathRoots
+	for word := range strings.FieldsSeq(def.Binding(pathRootsBinding)) {
+		roots = append(roots, word+"/")
+	}
+	return roots
+}
+
+// contain returns whether prefix, the part of a word before a path, is
+// one of roots.
+func (roots pathRoots) contain(prefix string) bool {
+	return slices.Contains(roots, prefix)
+}
+
+// union returns roots together with each root in other that roots does
+// not contain.
+func (roots pathRoots) union(other pathRoots) pathRoots {
+	for _, root := range other {
+		if !roots.contain(root) {
+			roots = append(roots, root)
+		}
+	}
+	return roots
 }
 
 // dirSpelling is a spelling of the base dir in commands, with the same
@@ -237,10 +279,11 @@ type namedPath struct {
 	spelling dirSpelling
 	// rel is the path relative to the base dir.
 	rel string
-	// startsWord reports whether the path starts a word of the command.
-	// Otherwise word is the word that contains the path.
-	startsWord bool
-	word       string
+	// prefix is the part of word before the path. It is empty when the
+	// path starts the word.
+	prefix string
+	// word is the word of the text that contains the path.
+	word string
 }
 
 // pathsIn yields the paths in s that start with a spelling of the base
@@ -262,11 +305,11 @@ func (sp dirSpellings) pathsIn(s string) iter.Seq[namedPath] {
 				}
 				rel := strings.TrimRight(s[i+len(spelling.base):end], "/")
 				if rel != "" && !yield(namedPath{
-					start:      i,
-					spelling:   spelling,
-					rel:        rel,
-					startsWord: wordStart == i,
-					word:       s[wordStart:end],
+					start:    i,
+					spelling: spelling,
+					rel:      rel,
+					prefix:   s[wordStart:i],
+					word:     s[wordStart:end],
 				}) {
 					return
 				}
