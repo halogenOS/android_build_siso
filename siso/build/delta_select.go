@@ -309,7 +309,8 @@ type staleReason struct{ name string }
 var (
 	// staleOutputMissing: the base build did not write the file.
 	staleOutputMissing = staleReason{"output missing"}
-	// staleInputNewer: the file, an input, is newer than an output.
+	// staleInputNewer: the file, an input, changed after the step that
+	// generated the outputs started.
 	staleInputNewer = staleReason{"input newer"}
 	// staleInputsUnchecked: the inputs could not be checked.
 	staleInputsUnchecked = staleReason{"inputs unchecked"}
@@ -348,7 +349,7 @@ func (s staleStep) describe() string {
 	case staleOutputMissing:
 		return fmt.Sprintf("%s: the base build did not write %s", s.output, s.file)
 	case staleInputNewer:
-		return fmt.Sprintf("%s: the input %s is newer than the outputs", s.output, s.file)
+		return fmt.Sprintf("%s: the input %s changed after the step started in the base build", s.output, s.file)
 	case staleInputsUnchecked:
 		return fmt.Sprintf("%s: the inputs could not be checked: %v", s.output, s.err)
 	case staleCommandNotRecorded:
@@ -366,8 +367,9 @@ func (s staleStep) describe() string {
 // checkBaseStep reports why def, a step outside the delta, is not current
 // in the base build, and false when it is current: the base build wrote
 // every file that def writes, with the command, the inputs, the outputs
-// and the sandboxing of def, and no input is newer than those files,
-// apart from the inputs that skipSourcesEditedInPreparedRun leaves out.
+// and the sandboxing of def, and no input changed after the step that
+// generated those files started, apart from the inputs that
+// skipSourcesEditedInPreparedRun leaves out.
 // It records the state of the names that def writes for the steps that
 // read them.
 func (b *Builder) checkBaseStep(ctx context.Context, def StepDef) (staleStep, bool) {
@@ -384,21 +386,21 @@ func (b *Builder) checkBaseStep(ctx context.Context, def StepDef) (staleStep, bo
 	stale := func(reason staleReason, file string) (staleStep, bool) {
 		return staleStep{output: output, reason: reason, file: b.path.MaybeToWD(ctx, file)}, true
 	}
-	restat := def.Binding("restat") != ""
+	out := loadOutputState(ctx, b, files, hashfs.OutputFinishOf(def.Binding("restat")))
+	switch {
+	case out.missing != "":
+		return stale(staleOutputMissing, out.missing)
+	case in.err != nil:
+		return staleStep{output: output, reason: staleInputsUnchecked, err: in.err}, true
+	case out.inputNewer(in):
+		return stale(staleInputNewer, in.name)
+	}
 	for _, fname := range files {
 		fi, err := b.hashFS.Stat(ctx, b.path.ExecRoot, fname)
 		if err != nil {
 			return stale(staleOutputMissing, fname)
 		}
-		mtime := fi.ModTime()
-		if restat {
-			mtime = fi.UpdatedTime()
-		}
 		switch {
-		case in.err != nil:
-			return staleStep{output: output, reason: staleInputsUnchecked, err: in.err}, true
-		case in.mtime.After(mtime):
-			return stale(staleInputNewer, in.name)
 		case def.Binding("generator") != "":
 			// The command of a generator step always counts as the
 			// same, as in checkUpToDate.

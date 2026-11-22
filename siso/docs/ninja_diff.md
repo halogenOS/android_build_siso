@@ -126,6 +126,23 @@
  * **Siso:** similar with [n2](https://neugierig.org/software/blog/2022/03/n2.html),
      re-run when inputs/outputs list has changed too.
 
+## Inputs modified while a step runs
+
+ * **Ninja:** logs the start time of the command for ordinary edges, and the
+     newest output mtime for restat and generator edges, unless a restat edge
+     left an output unchanged
+     ([build.cc](https://github.com/ninja-build/ninja/blob/v1.13.2/src/build.cc#L915-L948),
+     [build_log.cc](https://github.com/ninja-build/ninja/blob/v1.13.2/src/build_log.cc#L90-L109)).
+     The next build runs an edge again when an input is newer than the logged
+     time ([graph.cc](https://github.com/ninja-build/ninja/blob/v1.13.2/src/graph.cc#L317-L360)).
+     Checked against Ninja 1.13.2 on 2026-11-22.
+ * **siso:** records, for each output, when the step that generated it
+     started, restat and generator steps included, and runs the step again
+     when an input is newer than that, so an input modified while the step
+     ran makes the next build run it again. For outputs that an older siso
+     recorded without the start, siso compares the inputs with the time the
+     step finished.
+
 ## Absolute paths in include/subninja statements
 
   * **Ninja:** Allows absolute paths in `include` and `subninja` statements.

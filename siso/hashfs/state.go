@@ -699,6 +699,7 @@ func (ies *initialEntryStates) initStateEntry(ctx context.Context, es *entryStat
 	es.e.mtime = entTime
 	es.e.mode = mode
 	es.e.updatedTime = updatedTime
+	es.e.startedTime = stepStartFromProto(es.ent.StartedTime)
 	es.e.target = es.ent.Target
 	es.e.src = src
 	es.e.d = entDigest
@@ -832,6 +833,9 @@ func (ies *initialEntryStates) handleBeforeLocal(ctx context.Context, es *entryS
 	// keep this entry to preserve cmdhash
 	// but use mtime of actual file.
 	es.e.mtime = fi.ModTime()
+	// the start of the step predates the edit, so compare the inputs with
+	// the finish time, as for state without a start.
+	es.e.startedTime = StepStart{}
 	return nil
 }
 
@@ -1355,35 +1359,12 @@ func (hfs *HashFS) State(ctx context.Context) *pb.State {
 			}
 			if !ed.IsZero() || e.isSymlink() || (e.directory == nil && len(e.cmdhash) > 0) {
 				e.mu.RLock()
-				state.Entries = append(state.Entries, &pb.Entry{
-					Id: &pb.FileID{
-						ModTime: e.mtime.UnixNano(),
-					},
-					Name:         name,
-					Digest:       fromDigest(e.d),
-					IsExecutable: isExecutableMode(e.mode),
-					Target:       e.target,
-					CmdHash:      e.cmdhash,
-					EdgeHash:     e.edgehash,
-					Action:       fromDigest(e.action),
-					Local:        e.local,
-					UpdatedTime:  e.updatedTime.UnixNano(),
-				})
+				state.Entries = append(state.Entries, e.stateEntry(name))
 				e.mu.RUnlock()
 			} else if e.directory != nil && len(e.cmdhash) > 0 {
 				// preserve dir for cmdhash
 				e.mu.RLock()
-				state.Entries = append(state.Entries, &pb.Entry{
-					Id: &pb.FileID{
-						ModTime: e.mtime.UnixNano(),
-					},
-					Name:        name,
-					CmdHash:     e.cmdhash,
-					EdgeHash:    e.edgehash,
-					Action:      fromDigest(e.action),
-					Local:       e.local,
-					UpdatedTime: e.updatedTime.UnixNano(),
-				})
+				state.Entries = append(state.Entries, e.stateEntry(name))
 				e.mu.RUnlock()
 			} else if len(e.cmdhash) > 0 {
 				clog.Warningf(ctx, "wrong entry for %s: cmdhash is set, but no digest?", name)
@@ -1472,6 +1453,26 @@ func loadJournal(ctx context.Context, fname string, state *pb.State) bool {
 	return true
 }
 
+// stateEntry returns e as the entry of fname in a saved state. The caller
+// holds e.mu.
+func (e *entry) stateEntry(fname string) *pb.Entry {
+	return &pb.Entry{
+		Id: &pb.FileID{
+			ModTime: e.mtime.UnixNano(),
+		},
+		Name:         fname,
+		Digest:       fromDigest(e.d),
+		IsExecutable: isExecutableMode(e.mode),
+		Target:       e.target,
+		CmdHash:      e.cmdhash,
+		EdgeHash:     e.edgehash,
+		Action:       fromDigest(e.action),
+		Local:        e.local,
+		UpdatedTime:  e.updatedTime.UnixNano(),
+		StartedTime:  e.startedTime.proto(),
+	}
+}
+
 func (hfs *HashFS) journalEntry(ctx context.Context, fname string, e *entry) {
 	// If there are any tainted files, don't journal the entry.
 	// This is because trainted files may have been modified by the user,
@@ -1485,20 +1486,7 @@ func (hfs *HashFS) journalEntry(ctx context.Context, fname string, e *entry) {
 		hfs.digester.compute(ctx, fname, e)
 	}
 	e.mu.Lock()
-	ent := &pb.Entry{
-		Id: &pb.FileID{
-			ModTime: e.mtime.UnixNano(),
-		},
-		Name:         fname,
-		Digest:       fromDigest(e.d),
-		IsExecutable: isExecutableMode(e.mode),
-		Target:       e.target,
-		CmdHash:      e.cmdhash,
-		EdgeHash:     e.edgehash,
-		Action:       fromDigest(e.action),
-		Local:        e.local,
-		UpdatedTime:  e.updatedTime.UnixNano(),
-	}
+	ent := e.stateEntry(fname)
 	e.mu.Unlock()
 	err := JournalEntry(&hfs.journal, ent)
 	if err != nil {

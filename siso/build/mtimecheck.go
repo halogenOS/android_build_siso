@@ -16,6 +16,7 @@ import (
 
 	log "github.com/golang/glog"
 
+	"go.chromium.org/build/siso/hashfs"
 	"go.chromium.org/build/siso/o11y/clog"
 	"go.chromium.org/build/siso/o11y/trace"
 )
@@ -67,7 +68,7 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 	ctx, span := trace.NewSpan(ctx, "mtime-check")
 	defer span.Close(nil)
 
-	out := outputMtime(ctx, b, stepManifest.outputs, stepDef.Binding("restat") != "")
+	out := loadOutputState(ctx, b, stepManifest.outputs, hashfs.OutputFinishOf(stepDef.Binding("restat")))
 	in := inputMtime(ctx, b, stepDef)
 
 	// TODO(b/288419130): make sure it covers all cases as ninja does.
@@ -90,7 +91,7 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 	}
 
 	if log.V(1) {
-		clog.Infof(ctx, "skip: in:%s < out:%s %s", in.name, out.name, out.mtime.Sub(in.mtime))
+		clog.Infof(ctx, "skip: in:%s modified %s before the step generating %s started", in.name, out.inputCutoff.Sub(in.mtime), out.name)
 	}
 	span.SetAttr("skip", true)
 	return true
@@ -99,7 +100,7 @@ func (b *Builder) checkUpToDate(ctx context.Context, stepDef StepDef, stepManife
 // inputsOutdated reports and explains whether the outputs of a step are
 // out of date against its inputs: its recorded deps are missing or stale,
 // an input is missing or changed in this build, an output is missing, or
-// an input is newer than the oldest output.
+// an input changed after the step that generated the outputs started.
 func (b *Builder) inputsOutdated(ctx context.Context, span *trace.Span, outname string, out outputState, in inputState) bool {
 	if in.err != nil {
 		clog.Infof(ctx, "need %v", in.err)
@@ -116,13 +117,13 @@ func (b *Builder) inputsOutdated(ctx context.Context, span *trace.Span, outname 
 		fmt.Fprintf(b.explainWriter, "deps for %s %s: %v\n", outname, reason, in.err)
 		return true
 	}
-	if b.outputMissing(ctx, span, outname, out) {
+	if b.outputMissing(ctx, span, out) {
 		return true
 	}
-	if in.mtime.After(out.mtime) {
-		clog.Infof(ctx, "need: in:%s > out:%s %s: in:%s out:%s", in.name, out.name, in.mtime.Sub(out.mtime), in.mtime, out.mtime)
+	if out.inputNewer(in) {
+		clog.Infof(ctx, "need: in:%s modified %s after the step generating %s started: in:%s start:%s", in.name, in.mtime.Sub(out.inputCutoff), out.name, in.mtime, out.inputCutoff)
 		span.SetAttr("run-reason", "dirty")
-		fmt.Fprintf(b.explainWriter, "output %s older than most recent input %s: out:%s in:+%s\n", outname, b.path.MaybeToWD(ctx, in.name), out.mtime.Format(time.RFC3339), in.mtime.Sub(out.mtime))
+		fmt.Fprintf(b.explainWriter, "input %s modified %s after the step generating %s started at %s\n", b.path.MaybeToWD(ctx, in.name), in.mtime.Sub(out.inputCutoff), outname, out.inputCutoff.Format(time.RFC3339))
 		return true
 	}
 	return false
@@ -130,13 +131,13 @@ func (b *Builder) inputsOutdated(ctx context.Context, span *trace.Span, outname 
 
 // outputMissing reports and explains whether an output of a step is
 // missing.
-func (b *Builder) outputMissing(ctx context.Context, span *trace.Span, outname string, out outputState) bool {
-	if !out.mtime.IsZero() {
+func (b *Builder) outputMissing(ctx context.Context, span *trace.Span, out outputState) bool {
+	if out.missing == "" {
 		return false
 	}
 	clog.Infof(ctx, "need: output doesn't exist")
 	span.SetAttr("run-reason", "no-output")
-	fmt.Fprintf(b.explainWriter, "output %s doesn't exist\n", outname)
+	fmt.Fprintf(b.explainWriter, "output %s doesn't exist\n", b.path.MaybeToWD(ctx, out.missing))
 	return true
 }
 
@@ -242,29 +243,37 @@ func (b *Builder) flushLocalOutputs(ctx context.Context, span *trace.Span, outna
 
 // outputState is what the last build recorded for the outputs of a step.
 type outputState struct {
-	// name is the oldest output, or the first missing one.
-	name string
-	// mtime is the time of the oldest output, or zero when an output
-	// is missing.
-	mtime time.Time
+	// name is the output with the earliest inputCutoff, or the first
+	// missing one when no output exists.
+	name        string
+	inputCutoff time.Time
+	// missing is the first missing output, or empty when every output
+	// exists.
+	missing string
 	// cmdHash and edgeHash are the command hash and the edge hash
 	// that produced the outputs.
 	cmdHash, edgeHash []byte
 }
 
-// outputMtime returns the state of outputs.
-func outputMtime(ctx context.Context, b *Builder, outputs []string, restat bool) outputState {
-	var oerr error
-	var outmtime time.Time
+// inputNewer reports whether in, the state of the inputs, has an input
+// newer than the input cutoff of the outputs.
+func (out outputState) inputNewer(in inputState) bool {
+	return in.mtime.After(out.inputCutoff)
+}
+
+// loadOutputState returns the state of outputs, with finish as the
+// recorded time that tells when their step finished.
+func loadOutputState(ctx context.Context, b *Builder, outputs []string, finish hashfs.OutputFinish) outputState {
+	var missing string
+	var cutoff time.Time
 	var outcmdhash []byte
 	var edgehash []byte
 	out0 := ""
 	for i, outPath := range outputs {
 		fi, err := b.hashFS.Stat(ctx, b.path.ExecRoot, outPath)
 		if err != nil {
-			if oerr == nil {
-				out0 = outPath
-				oerr = err
+			if missing == "" {
+				missing = outPath
 			}
 			continue
 		}
@@ -281,30 +290,21 @@ func outputMtime(ctx context.Context, b *Builder, outputs []string, restat bool)
 			}
 			outcmdhash = nil
 		}
-		var t time.Time
-		if restat {
-			t = fi.UpdatedTime()
-		} else {
-			t = fi.ModTime()
-		}
-		if outmtime.IsZero() {
-			outmtime = t
-			out0 = outPath
-			continue
-		}
-		if outmtime.After(t) {
-			outmtime = t
+		t := fi.InputCutoff(finish)
+		if out0 == "" || cutoff.After(t) {
+			cutoff = t
 			out0 = outPath
 		}
 	}
-	if oerr != nil {
-		outmtime = time.Time{}
+	if out0 == "" {
+		out0 = missing
 	}
 	return outputState{
-		name:     out0,
-		mtime:    outmtime,
-		cmdHash:  outcmdhash,
-		edgeHash: edgehash,
+		name:        out0,
+		inputCutoff: cutoff,
+		missing:     missing,
+		cmdHash:     outcmdhash,
+		edgeHash:    edgehash,
 	}
 }
 

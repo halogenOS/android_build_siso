@@ -296,10 +296,14 @@ func (a *ideAnalyzer) analyzeTarget(ctx context.Context, target string) (*pb.Ana
 			}
 			return result, nil
 		}
-		if nodeEnt != nil && nodeEnt.GetUpdatedTime() < ent.GetId().GetModTime() {
+		if nodeEnt == nil {
+			continue
+		}
+		cutoff := hashfs.EntryInputCutoff(nodeEnt, hashfs.OutputFinishOf(inEdge.Binding("restat")))
+		if inputModified := time.Unix(0, ent.GetId().GetModTime()); inputModified.After(cutoff) {
 			result.Status = &pb.AnalysisResult_Status{
 				Code:          pb.AnalysisResult_Status_CODE_BUILD_FAILED,
-				StatusMessage: proto.String(fmt.Sprintf("target is not up-to-date: %q(%d) is older than %q(%d)", node.Path(), nodeEnt.GetUpdatedTime(), input.Path(), ent.GetId().GetModTime())),
+				StatusMessage: proto.String(fmt.Sprintf("target is not up-to-date: %q(%d) changed after the step generating %q started(%d)", input.Path(), inputModified.UnixNano(), node.Path(), cutoff.UnixNano())),
 			}
 			return result, nil
 		}

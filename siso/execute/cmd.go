@@ -105,6 +105,10 @@ type Cmd struct {
 	// EdgeHash is a hash of the inputs/outputs paths, which is used to check for changes in the inputs/outputs since it was last executed.
 	EdgeHash []byte
 
+	// StartTime is when the step that runs the cmd started, before it
+	// checked the inputs. Recording the outputs requires it.
+	StartTime time.Time
+
 	// ExecRoot is an exec root directory of the cmd.
 	ExecRoot string
 
@@ -951,17 +955,21 @@ func (c *Cmd) RecordPreOutputs(ctx context.Context) {
 
 // RecordOutputs records cmd's outputs from action result in hashfs.
 func (c *Cmd) RecordOutputs(ctx context.Context, ds hashfs.DataSource, now time.Time) error {
+	start, err := c.stepStart()
+	if err != nil {
+		return err
+	}
 	entries, additionalEntries := c.entriesFromResult(ctx, ds, now)
 	clog.Infof(ctx, "output entries %d+%d", len(entries), len(additionalEntries))
-	entries = c.computeOutputEntries(entries, now, c.CmdHash)
-	err := c.HashFS.Update(ctx, c.ExecRoot, entries)
+	entries = c.computeOutputEntries(entries, now, start, c.CmdHash)
+	err = c.HashFS.Update(ctx, c.ExecRoot, entries)
 	if err != nil {
 		return fmt.Errorf("failed to update hashfs from remote: %w", err)
 	}
 	if len(additionalEntries) == 0 {
 		return nil
 	}
-	additionalEntries = c.computeOutputEntries(additionalEntries, now, nil)
+	additionalEntries = c.computeOutputEntries(additionalEntries, now, start, nil)
 	err = c.HashFS.Update(ctx, c.ExecRoot, additionalEntries)
 	if err != nil {
 		return fmt.Errorf("failed to update hashfs from remote[additional]: %w", err)
@@ -1048,11 +1056,21 @@ func updateLocalOutputDir(ctx context.Context, hfs *hashfs.HashFS, root, dir str
 	return hfs.Update(ctx, root, ents)
 }
 
-// computeOutputEntries computes output entries to have updatedTime and cmdhash.
+// stepStart returns StartTime as the start that the outputs record, and an
+// error when the cmd has none.
+func (c *Cmd) stepStart() (hashfs.StepStart, error) {
+	if c.StartTime.IsZero() {
+		return hashfs.StepStart{}, fmt.Errorf("could not record the outputs of %s: the cmd has no start time", c.ID)
+	}
+	return hashfs.StepStartAt(c.StartTime), nil
+}
+
+// computeOutputEntries computes output entries to have updatedTime,
+// startedTime and cmdhash.
 // if c.Restat or c.ResetContent is true, it checks preOutputEntries recorded
 // by RecordPreOutputs and don't update mtime/is_changed
 // if entry is the same as before.
-func (c *Cmd) computeOutputEntries(entries []hashfs.UpdateEntry, updatedTime time.Time, cmdhash []byte) []hashfs.UpdateEntry {
+func (c *Cmd) computeOutputEntries(entries []hashfs.UpdateEntry, updatedTime time.Time, startedTime hashfs.StepStart, cmdhash []byte) []hashfs.UpdateEntry {
 	pre := make(map[string]hashfs.UpdateEntry)
 	if c.Restat || c.RestatContent {
 		// check with previous content recorded by
@@ -1075,6 +1093,7 @@ func (c *Cmd) computeOutputEntries(entries []hashfs.UpdateEntry, updatedTime tim
 			ent.EdgeHash = c.EdgeHash
 		}
 		ent.UpdatedTime = updatedTime
+		ent.StartedTime = startedTime
 		pent := pre[ent.Name]
 		switch {
 		case c.Restat && ent.IsLocal:
@@ -1103,6 +1122,10 @@ func (c *Cmd) computeOutputEntries(entries []hashfs.UpdateEntry, updatedTime tim
 
 // RecordOutputsFromLocal records cmd's outputs from local disk in hashfs.
 func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
+	start, err := c.stepStart()
+	if err != nil {
+		return err
+	}
 	if c.ExecRootInJailDir != "" {
 		// TODO: reconcile output dirs?
 		outputs := slices.Clone(c.Outputs)
@@ -1137,7 +1160,7 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 	if len(additionalFiles) > 0 {
 		sort.Strings(additionalFiles)
 		entries := retrieveLocalOutputEntries(ctx, c.HashFS, c.ExecRoot, additionalFiles)
-		entries = c.computeOutputEntries(entries, now, nil)
+		entries = c.computeOutputEntries(entries, now, start, nil)
 		err := c.HashFS.Update(ctx, c.ExecRoot, entries)
 		if err != nil {
 			return fmt.Errorf("failed to update hashfs from local[additional]: %w", err)
@@ -1149,8 +1172,8 @@ func (c *Cmd) RecordOutputsFromLocal(ctx context.Context, now time.Time) error {
 	}
 	sort.Strings(outs)
 	entries := retrieveLocalOutputEntries(ctx, c.HashFS, c.ExecRoot, outs)
-	entries = c.computeOutputEntries(entries, now, c.CmdHash)
-	err := c.HashFS.Update(ctx, c.ExecRoot, entries)
+	entries = c.computeOutputEntries(entries, now, start, c.CmdHash)
+	err = c.HashFS.Update(ctx, c.ExecRoot, entries)
 	if err != nil {
 		return fmt.Errorf("failed to update hashfs from local: %w", err)
 	}

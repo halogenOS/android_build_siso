@@ -130,11 +130,14 @@ type Entry struct {
 	// target is symlink target.
 	Target string `protobuf:"bytes,5,opt,name=target,proto3" json:"target,omitempty"`
 	// action, cmd, edge (inputs/outputs paths) that generated this file.
-	CmdHash       []byte  `protobuf:"bytes,6,opt,name=cmd_hash,json=cmdHash,proto3" json:"cmd_hash,omitempty"`
-	EdgeHash      []byte  `protobuf:"bytes,9,opt,name=edge_hash,json=edgeHash,proto3" json:"edge_hash,omitempty"`
-	Action        *Digest `protobuf:"bytes,7,opt,name=action,proto3" json:"action,omitempty"`
-	UpdatedTime   int64   `protobuf:"varint,8,opt,name=updated_time,json=updatedTime,proto3" json:"updated_time,omitempty"` // unix nano sec.
-	Local         bool    `protobuf:"varint,10,opt,name=local,proto3" json:"local,omitempty"`                               // local generated. not in RBE-CAS.
+	CmdHash     []byte  `protobuf:"bytes,6,opt,name=cmd_hash,json=cmdHash,proto3" json:"cmd_hash,omitempty"`
+	EdgeHash    []byte  `protobuf:"bytes,9,opt,name=edge_hash,json=edgeHash,proto3" json:"edge_hash,omitempty"`
+	Action      *Digest `protobuf:"bytes,7,opt,name=action,proto3" json:"action,omitempty"`
+	UpdatedTime int64   `protobuf:"varint,8,opt,name=updated_time,json=updatedTime,proto3" json:"updated_time,omitempty"` // unix nano sec.
+	// started_time is when the step that generated this file started,
+	// unset when no step recorded it.
+	StartedTime   *int64 `protobuf:"varint,11,opt,name=started_time,json=startedTime,proto3,oneof" json:"started_time,omitempty"` // unix nano sec.
+	Local         bool   `protobuf:"varint,10,opt,name=local,proto3" json:"local,omitempty"`                                      // local generated. not in RBE-CAS.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -228,6 +231,13 @@ func (x *Entry) GetAction() *Digest {
 func (x *Entry) GetUpdatedTime() int64 {
 	if x != nil {
 		return x.UpdatedTime
+	}
+	return 0
+}
+
+func (x *Entry) GetStartedTime() int64 {
+	if x != nil && x.StartedTime != nil {
+		return *x.StartedTime
 	}
 	return 0
 }
@@ -457,7 +467,7 @@ const file_state_proto_rawDesc = "" +
 	"\x06Digest\x12\x12\n" +
 	"\x04hash\x18\x01 \x01(\tR\x04hash\x12\x1d\n" +
 	"\n" +
-	"size_bytes\x18\x02 \x01(\x03R\tsizeBytes\"\xc8\x02\n" +
+	"size_bytes\x18\x02 \x01(\x03R\tsizeBytes\"\x81\x03\n" +
 	"\x05Entry\x12#\n" +
 	"\x02id\x18\x01 \x01(\v2\x13.siso.hashfs.FileIDR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12+\n" +
@@ -467,9 +477,11 @@ const file_state_proto_rawDesc = "" +
 	"\bcmd_hash\x18\x06 \x01(\fR\acmdHash\x12\x1b\n" +
 	"\tedge_hash\x18\t \x01(\fR\bedgeHash\x12+\n" +
 	"\x06action\x18\a \x01(\v2\x13.siso.hashfs.DigestR\x06action\x12!\n" +
-	"\fupdated_time\x18\b \x01(\x03R\vupdatedTime\x12\x14\n" +
+	"\fupdated_time\x18\b \x01(\x03R\vupdatedTime\x12&\n" +
+	"\fstarted_time\x18\v \x01(\x03H\x00R\vstartedTime\x88\x01\x01\x12\x14\n" +
 	"\x05local\x18\n" +
-	" \x01(\bR\x05local\"P\n" +
+	" \x01(\bR\x05localB\x0f\n" +
+	"\r_started_time\"P\n" +
 	"\fBuildTargets\x12\x18\n" +
 	"\atargets\x18\x01 \x03(\tR\atargets\x12&\n" +
 	"\x03run\x18\x02 \x01(\v2\x14.siso.hashfs.RunSpanR\x03run\"\xea\x01\n" +
@@ -527,6 +539,7 @@ func file_state_proto_init() {
 	if File_state_proto != nil {
 		return
 	}
+	file_state_proto_msgTypes[2].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

@@ -645,3 +645,52 @@ func BenchmarkLoadState(b *testing.B) {
 		}
 	}
 }
+
+// TestState_StartedTime checks that the state saves the start time that
+// Update records for an output, also when a later run of the step writes
+// the same content again.
+func TestState_StartedTime(t *testing.T) {
+	ctx := t.Context()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashFS, err := hashfs.New(ctx, hashfs.Option{StateFile: filepath.Join(dir, ".siso_fs_state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		err := hashFS.Close(ctx)
+		if err != nil {
+			t.Errorf("close=%v", err)
+		}
+	}()
+	err = hashFS.WaitReady(ctx)
+	if err != nil {
+		t.Fatalf("WaitReady=%v; want nil", err)
+	}
+
+	firstStart := time.Date(2025, time.November, 22, 23, 41, 0, 0, time.UTC)
+	secondStart := firstStart.Add(time.Hour)
+	data := digest.FromBytes("gen.out", []byte("generated"))
+	for _, start := range []time.Time{firstStart, secondStart} {
+		err = hashFS.Update(ctx, dir, []hashfs.UpdateEntry{{
+			Name:        "gen.out",
+			Entry:       &merkletree.Entry{Name: "gen.out", Data: data},
+			Mode:        0644,
+			ModTime:     firstStart.Add(time.Minute),
+			CmdHash:     []byte("cmdhash"),
+			UpdatedTime: start.Add(time.Minute),
+			StartedTime: hashfs.StepStartAt(start),
+			IsChanged:   true,
+		}})
+		if err != nil {
+			t.Fatalf("Update(start=%s)=%v; want nil", start, err)
+		}
+	}
+
+	ent := hashfs.StateMap(hashFS.State(ctx))[filepath.ToSlash(filepath.Join(dir, "gen.out"))]
+	if got, want := ent.GetStartedTime(), secondStart.UnixNano(); got != want {
+		t.Errorf("started_time=%d; want %d", got, want)
+	}
+}

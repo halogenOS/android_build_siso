@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/google/subcommands"
 	"google.golang.org/protobuf/encoding/prototext"
@@ -123,6 +124,7 @@ func (c *Command) run(ctx context.Context) error {
 	}
 
 	cmd := &execute.Cmd{
+		StartTime:         time.Now(),
 		ExecRoot:          execRoot,
 		Dir:               dir,
 		Inputs:            req.Inputs,

@@ -33,6 +33,10 @@ message Entry {
 
   int64 updated_time = 8; // unix nano sec.
 
+  // started_time is when the step that generated this file started,
+  // unset when no step recorded it.
+  optional int64 started_time = 11; // unix nano sec.
+
   bool local = 10; // local generated. not in RBE-CAS.
 }
 

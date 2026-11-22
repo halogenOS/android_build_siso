@@ -214,7 +214,7 @@ func TestEntriesFromResult_Auxiliary(t *testing.T) {
 			Mode:        0644,
 		},
 	}
-	if diff := cmp.Diff(entries, wantEntries, cmpopts.IgnoreUnexported(hashfs.UpdateEntry{}, merkletree.Entry{}, digest.Data{}), cmpopts.IgnoreFields(hashfs.UpdateEntry{}, "Action")); diff != "" {
+	if diff := cmp.Diff(entries, wantEntries, cmpopts.IgnoreUnexported(hashfs.UpdateEntry{}, merkletree.Entry{}, digest.Data{}), cmpopts.EquateComparable(hashfs.StepStart{}), cmpopts.IgnoreFields(hashfs.UpdateEntry{}, "Action")); diff != "" {
 		t.Errorf("entries mismatch (-got +want):\n%s", diff)
 	}
 

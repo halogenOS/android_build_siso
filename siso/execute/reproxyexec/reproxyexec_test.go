@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	lpb "github.com/bazelbuild/reclient/api/log"
 	ppb "github.com/bazelbuild/reclient/api/proxy"
@@ -76,13 +77,14 @@ func TestRun_Unauthenticated(t *testing.T) {
 		connAddress: s.Addr(),
 	}
 	err = re.Run(ctx, &execute.Cmd{
-		ID:       "stepid",
-		ExecRoot: dir,
-		Dir:      "out/siso",
-		HashFS:   hashFS,
-		Args:     []string{"../../third_party/llvm-build/Release+Asserts/bin/clang++", "-c", "../../base/base.cc", "-o", "obj/base/base.o"},
-		Inputs:   []string{"base/base.cc", "third_party/llvm-build/Release+Asserts/bin/clang++"},
-		Outputs:  []string{"out/siso/obj/base/base.o"},
+		ID:        "stepid",
+		ExecRoot:  dir,
+		Dir:       "out/siso",
+		HashFS:    hashFS,
+		StartTime: cmdStartTime,
+		Args:      []string{"../../third_party/llvm-build/Release+Asserts/bin/clang++", "-c", "../../base/base.cc", "-o", "obj/base/base.o"},
+		Inputs:    []string{"base/base.cc", "third_party/llvm-build/Release+Asserts/bin/clang++"},
+		Outputs:   []string{"out/siso/obj/base/base.o"},
 		REProxyConfig: &execute.REProxyConfig{
 			ExecStrategy: "remote_local_fallback",
 			Labels: map[string]string{
@@ -100,6 +102,9 @@ func TestRun_Unauthenticated(t *testing.T) {
 		t.Errorf("Run(ctx, cmd)=%v; want %v", err, codes.Unauthenticated)
 	}
 }
+
+// cmdStartTime is when the steps of the cmds in these tests started.
+var cmdStartTime = time.Date(2025, time.November, 22, 23, 41, 0, 0, time.UTC)
 
 func TestRun_RemoteSuccess(t *testing.T) {
 	defer glog.Flush()
@@ -152,13 +157,14 @@ func TestRun_RemoteSuccess(t *testing.T) {
 	}
 
 	err = re.Run(ctx, &execute.Cmd{
-		ID:       "stepid",
-		ExecRoot: dir,
-		Dir:      "out/siso",
-		HashFS:   hashFS,
-		Args:     []string{"../../third_party/llvm-build/Release+Asserts/bin/clang++", "-c", "../../base/base.cc", "-o", "obj/base/base.o"},
-		Inputs:   []string{"base/base.cc", "third_party/llvm-build/Release+Asserts/bin/clang++"},
-		Outputs:  []string{"out/siso/obj/base/base.o"},
+		ID:        "stepid",
+		ExecRoot:  dir,
+		Dir:       "out/siso",
+		HashFS:    hashFS,
+		StartTime: cmdStartTime,
+		Args:      []string{"../../third_party/llvm-build/Release+Asserts/bin/clang++", "-c", "../../base/base.cc", "-o", "obj/base/base.o"},
+		Inputs:    []string{"base/base.cc", "third_party/llvm-build/Release+Asserts/bin/clang++"},
+		Outputs:   []string{"out/siso/obj/base/base.o"},
 		REProxyConfig: &execute.REProxyConfig{
 			ExecStrategy: "remote_local_fallback",
 			Labels: map[string]string{
@@ -255,13 +261,14 @@ func TestRun_LocalFallback(t *testing.T) {
 	}
 
 	err = re.Run(ctx, &execute.Cmd{
-		ID:       "stepid",
-		ExecRoot: dir,
-		Dir:      "out/siso",
-		HashFS:   hashFS,
-		Args:     []string{"../../third_party/llvm-build/Release+Asserts/bin/clang++", "-c", "../../base/base.cc", "-o", "obj/base/base.o"},
-		Inputs:   []string{"base/base.cc", "third_party/llvm-build/Release+Asserts/bin/clang++"},
-		Outputs:  []string{"out/siso/obj/base/base.o"},
+		ID:        "stepid",
+		ExecRoot:  dir,
+		Dir:       "out/siso",
+		HashFS:    hashFS,
+		StartTime: cmdStartTime,
+		Args:      []string{"../../third_party/llvm-build/Release+Asserts/bin/clang++", "-c", "../../base/base.cc", "-o", "obj/base/base.o"},
+		Inputs:    []string{"base/base.cc", "third_party/llvm-build/Release+Asserts/bin/clang++"},
+		Outputs:   []string{"out/siso/obj/base/base.o"},
 		REProxyConfig: &execute.REProxyConfig{
 			ExecStrategy: "remote_local_fallback",
 			Labels: map[string]string{

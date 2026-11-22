@@ -1311,6 +1311,7 @@ type UpdateEntry struct {
 	EdgeHash    []byte
 	Action      digest.Digest
 	UpdatedTime time.Time
+	StartedTime StepStart
 	IsChanged   bool
 
 	// IsLocal=true uses Entry, but assumes file exists on local,
@@ -1420,6 +1421,7 @@ func (hfs *HashFS) Update(ctx context.Context, execRoot string, entries []Update
 				e.action = ent.Action
 				e.local = ent.IsLocal
 				e.updatedTime = ent.UpdatedTime
+				e.startedTime = ent.StartedTime
 				e.isChanged = ent.IsChanged
 				e.entryErrLogged.Store(false)
 				e.mu.Unlock()
@@ -1432,6 +1434,7 @@ func (hfs *HashFS) Update(ctx context.Context, execRoot string, entries []Update
 				e.action = ent.Action
 				e.local = ent.IsLocal
 				e.updatedTime = ent.UpdatedTime
+				e.startedTime = ent.StartedTime
 				e.isChanged = ent.IsChanged
 			}
 			if errors.Is(e.err, context.Canceled) {
@@ -1484,6 +1487,7 @@ func (hfs *HashFS) Update(ctx context.Context, execRoot string, entries []Update
 				src:         ent.Entry.Data,
 				d:           ent.Entry.Data.Digest(),
 				updatedTime: ent.UpdatedTime,
+				startedTime: ent.StartedTime,
 				isChanged:   ent.IsChanged,
 			}
 			err := hfs.dirStoreAndNotify(ctx, fname, e)
@@ -1521,6 +1525,7 @@ func (hfs *HashFS) Update(ctx context.Context, execRoot string, entries []Update
 				target:   ent.Entry.Target,
 
 				updatedTime: ent.UpdatedTime,
+				startedTime: ent.StartedTime,
 				isChanged:   ent.IsChanged,
 			}
 			err := hfs.dirStoreAndNotify(ctx, fname, e)
@@ -1548,6 +1553,7 @@ func (hfs *HashFS) Update(ctx context.Context, execRoot string, entries []Update
 				directory: &directory{},
 
 				updatedTime: ent.UpdatedTime,
+				startedTime: ent.StartedTime,
 				isChanged:   ent.IsChanged,
 			}
 			err := hfs.dirStoreAndNotify(ctx, fname, e)
@@ -1588,6 +1594,7 @@ func (hfs *HashFS) RetrieveUpdateEntries(ctx context.Context, root string, fname
 			EdgeHash:    fi.EdgeHash(),
 			Action:      fi.Action(),
 			UpdatedTime: fi.UpdatedTime(),
+			StartedTime: fi.e.getStartedTime(),
 			IsChanged:   fi.IsChanged(),
 		})
 	}
@@ -1635,6 +1642,7 @@ func (hfs *HashFS) RetrieveUpdateEntriesFromLocal(ctx context.Context, root stri
 			ent.EdgeHash = fi.EdgeHash()
 			ent.Action = fi.Action()
 			ent.UpdatedTime = fi.UpdatedTime()
+			ent.StartedTime = fi.e.getStartedTime()
 			ent.IsChanged = fi.IsChanged()
 		}
 		ents = append(ents, ent)
@@ -1808,6 +1816,8 @@ type entry struct {
 	// need to distinguish from mtime for restat=1.
 	// updatedTime should be equal or newer than mtime.
 	updatedTime time.Time
+	// startedTime is when the step that generated the file started.
+	startedTime StepStart
 
 	entryErrLogged atomic.Bool
 
@@ -1993,6 +2003,12 @@ func (e *entry) getUpdatedTime() time.Time {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.updatedTime
+}
+
+func (e *entry) getStartedTime() StepStart {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.startedTime
 }
 
 func (e *entry) updateDir(ctx context.Context, hfs *HashFS, dname string) []string {
@@ -2572,6 +2588,9 @@ func (d *directory) storeEntry(ctx context.Context, fname string, e *entry) (*en
 				ee.mtime = e.mtime
 				if ee.updatedTime.Before(e.updatedTime) {
 					ee.updatedTime = e.updatedTime
+				}
+				if _, ok := e.startedTime.Time(); ok {
+					ee.startedTime = e.startedTime
 				}
 				ee.isChanged = e.isChanged
 				ee.mu.Unlock()
