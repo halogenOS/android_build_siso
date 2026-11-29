@@ -64,9 +64,11 @@
       build sets to other values. The build fails when the Ninja file does not
       define one of them. A step is in the delta when its command or rspfile
       content refers to one of them, directly or through other bindings, or
-      when it reads an output of a step in the delta. The files that a step
-      reads are its inputs and its recorded deps, or also its order-only
-      inputs while it has no recorded deps.
+      when it reads an output of a step in the delta. A step that the targets
+      reach only through validations is in the delta only when it refers to
+      one of them or reads an output of another such step in the delta. The
+      files that a step reads are its inputs and its recorded deps, or also
+      its order-only inputs while it has no recorded deps.
       * A delta build (`-delta_base_dir`, `-delta_dir`) continues from the
         state of the build in the base dir, runs only the steps in the delta
         and writes their outputs into the delta dir. Every other step that the

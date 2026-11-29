@@ -65,11 +65,14 @@ func (readsNeedsBaseOutput) verdict() deltaVerdict { return deltaVerdictReadsNee
 // deltaMembership decides which steps of a graph are in the delta. A step
 // is in the delta when its command or its rspfile content refers to one of
 // the delta variables, directly or through the bindings and variables that
-// they refer to, or when it reads an output of a step in the delta. The
-// files that a step reads are its trigger inputs and its recorded deps, or
-// its inputs and order-only inputs while it has no recorded deps. A step
-// outside the delta that reads an output of a step that the base build has
-// to build first follows that step.
+// they refer to, or when it reads an output of a step in the delta. A step
+// that the targets reach only through validations is in the delta only
+// when it refers to a delta variable or reads an output of another such
+// step in the delta, so a validation of a step in the delta stays with
+// the base build. The files that a step reads are its trigger inputs and
+// its recorded deps, or its inputs and order-only inputs while it has no
+// recorded deps. A step outside the delta that reads an output of a step
+// that the base build has to build first follows that step.
 //
 // The build that prepares a delta build and the delta build itself both
 // select their steps by it, so both split the graph alike.
@@ -179,13 +182,21 @@ func (m *deltaMembership) selectByRule(ctx context.Context, i int) (deltaReason,
 				Input:  m.path.MaybeToWD(ctx, in),
 				Writer: m.firstOutput(ctx, writer),
 			}
-		case verdict == deltaVerdictDelta:
+		case verdict == deltaVerdictDelta && m.joinsDeltaOf(i, writer):
 			return readsDeltaOutput{input: in}, nil
 		case verdict.needsBase() && needsBase == nil:
 			needsBase = readsNeedsBaseOutput{input: in}
 		}
 	}
 	return needsBase, nil
+}
+
+// joinsDeltaOf reports whether the step with index reader is in the delta
+// for reading an output of the step with index writer, a step in the
+// delta. A step that the targets reach only through validations joins only
+// the delta of another such step.
+func (m *deltaMembership) joinsDeltaOf(reader, writer int) bool {
+	return !m.steps[reader].validationOnly || m.steps[writer].validationOnly
 }
 
 // firstOutput returns the first output of the step with index i, relative

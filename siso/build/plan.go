@@ -292,6 +292,9 @@ type scheduledStep struct {
 	// inputs are the inputs and the order-only inputs of the step.
 	inputs []Target
 	ignore bool
+	// validationOnly reports whether the targets reach the step only
+	// through validations.
+	validationOnly bool
 }
 
 // allSteps selects every step, as the walk hands it over.
@@ -436,7 +439,7 @@ func walkTargets(ctx context.Context, sched *scheduler, graph Graph, targets []T
 			continue
 		}
 
-		validationQueue, err = scheduleTarget(ctx, sched, graph, t, nil, sched.prepare, validationQueue)
+		validationQueue, err = scheduleTarget(ctx, sched, graph, t, nil, sched.prepare, false, validationQueue)
 		if err != nil {
 			return fmt.Errorf("failed in schedule %s: %w", sched.path.MaybeToWD(ctx, targetPath(ctx, graph, t)), err)
 		}
@@ -452,7 +455,7 @@ func walkTargets(ctx context.Context, sched *scheduler, graph Graph, targets []T
 			case scanStateDone, scanStateIgnored:
 				continue
 			}
-			validationQueue, err = scheduleTarget(ctx, sched, graph, t, nil, false, validationQueue)
+			validationQueue, err = scheduleTarget(ctx, sched, graph, t, nil, false, true, validationQueue)
 			if err != nil {
 				return fmt.Errorf("failed in schedule %s: %w", sched.path.MaybeToWD(ctx, targetPath(ctx, graph, t)), err)
 			}
@@ -471,8 +474,9 @@ func (d DependencyCycleError) Error() string {
 }
 
 // scheduleTarget schedules a build plan for target, which is required to next StepDef, from graph into sched.
+// validationOnly reports whether the targets reach target only through validations.
 // It also returns validationQueue updated while scheduling.
-func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target Target, next StepDef, ignore bool, validationQueue []Target) ([]Target, error) {
+func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target Target, next StepDef, ignore, validationOnly bool, validationQueue []Target) ([]Target, error) {
 	targets := sched.plan.targets
 	scanState := targets[target].scan
 	switch scanState {
@@ -646,7 +650,7 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 					inIgnore = true
 				}
 			}
-			validationQueue, err = scheduleTarget(ctx, sched, graph, in, next, inIgnore, validationQueue)
+			validationQueue, err = scheduleTarget(ctx, sched, graph, in, next, inIgnore, validationOnly, validationQueue)
 			if err != nil {
 				if cycleErr, ok := errors.AsType[DependencyCycleError](err); ok {
 					if len(cycleErr.Targets) <= 1 || cycleErr.Targets[0] != cycleErr.Targets[len(cycleErr.Targets)-1] {
@@ -672,11 +676,12 @@ func scheduleTarget(ctx context.Context, sched *scheduler, graph Graph, target T
 		}
 	}
 	err = sched.selector.add(ctx, sched, graph, scheduledStep{
-		target: target,
-		edge:   newEdge,
-		step:   step,
-		inputs: inputs,
-		ignore: ignore,
+		target:         target,
+		edge:           newEdge,
+		step:           step,
+		inputs:         inputs,
+		ignore:         ignore,
+		validationOnly: validationOnly,
 	})
 	if err != nil {
 		return validationQueue, fmt.Errorf("schedule %s: %w", targetPath(ctx, graph, target), err)
