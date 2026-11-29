@@ -71,7 +71,7 @@ func newTraceEvents(fname string, metadata metadata.Metadata) *traceEvents {
 		done:       make(chan struct{}),
 		rbeWorkers: make(map[string]int),
 		metricsSamples: []metrics.Sample{
-			{Name: "/memory/classes/heap/objects:bytes"},
+			{Name: heapObjectsMetric},
 			{Name: "/gc/heap/allocs:bytes"},
 			{Name: "/memory/classes/total:bytes"},
 			{Name: "/sched/pauses/total/gc:seconds"},
@@ -300,6 +300,10 @@ func (te *traceEvents) sample(ctx context.Context, w io.Writer, t time.Time) {
 	}
 }
 
+// heapObjectsMetric is the runtime metric of the bytes that the objects in
+// the Go heap take, live ones and those not yet swept.
+const heapObjectsMetric = "/memory/classes/heap/objects:bytes"
+
 func (te *traceEvents) traceMemStats(t time.Time) []traceEventObject {
 	var alloc, totalAlloc, sys, numGC, pauseNs uint64
 
@@ -307,7 +311,7 @@ func (te *traceEvents) traceMemStats(t time.Time) []traceEventObject {
 	// See also: https://pkg.go.dev/runtime/metrics#hdr-Supported_metrics
 	for _, sample := range te.metricsSamples {
 		switch sample.Name {
-		case "/memory/classes/heap/objects:bytes":
+		case heapObjectsMetric:
 			if sample.Value.Kind() == metrics.KindUint64 {
 				alloc = sample.Value.Uint64()
 			}

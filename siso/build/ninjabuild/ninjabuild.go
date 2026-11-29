@@ -54,7 +54,7 @@ type globals struct {
 	// deps is where steps read their recorded deps: depsLog, or the
 	// deps log of the base build in a delta build. relocatedDeps is
 	// where the relocated steps of a delta build read theirs: depsLog.
-	deps, relocatedDeps depsSource
+	deps, relocatedDeps *depsSource
 
 	// node id -> edgeRuleHolder that produces the output
 	edgeRules []edgeRuleHolder
@@ -244,8 +244,8 @@ type depsSource struct {
 	paths func() []atomic.Pointer[depsPath]
 }
 
-func newDepsSource(log *DepsLog) depsSource {
-	return depsSource{
+func newDepsSource(log *DepsLog) *depsSource {
+	return &depsSource{
 		log: log,
 		paths: sync.OnceValue(func() []atomic.Pointer[depsPath] {
 			return make([]atomic.Pointer[depsPath], log.NumPaths())
@@ -310,7 +310,9 @@ func (g *Graph) reset(ctx context.Context) {
 	g.globals.depsLog.Reset()
 	g.globals.targetPaths = make([]string, g.globals.nstate.NumNodes())
 	g.globals.commandDigests = newCommandDigests()
-	g.globals.deps = newDepsSource(g.globals.deps.log)
+	if g.globals.deps != nil {
+		g.globals.deps = newDepsSource(g.globals.deps.log)
+	}
 	g.globals.relocatedDeps = newDepsSource(g.globals.depsLog)
 	g.globals.edgeRules = make([]edgeRuleHolder, g.globals.nstate.NumNodes())
 	g.globals.phony = make(map[string]bool)

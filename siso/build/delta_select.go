@@ -45,8 +45,9 @@ func (d *deltaRun) add(ctx context.Context, sched *scheduler, graph Graph, st sc
 // every other step against the base build. It fails when steps outside
 // the delta are not current in the base build. Otherwise it sets the
 // variable of the delta input time, relocates the path files and the
-// steps of the delta, marks the outputs of the other steps as sources, and
-// then adds the steps of the delta to the plan of sched.
+// steps of the delta, marks the outputs of the other steps as sources,
+// adds the steps of the delta to the plan of sched, and then drops what
+// only the other steps needed.
 func (d *deltaRun) finish(ctx context.Context, sched *scheduler, graph Graph) error {
 	err := d.membership.selectSteps(ctx, graph, func(i int) (deltaVerdict, error) {
 		stale, ok := d.base.checkBaseStep(ctx, d.steps[i].edge.StepDef)
@@ -98,7 +99,7 @@ func (d *deltaRun) finish(ctx context.Context, sched *scheduler, graph Graph) er
 			sched.addScheduled(ctx, graph, st.scheduledStep)
 		}
 	}
-	return nil
+	return d.dropStepsOutsideDelta(ctx, sched, graph)
 }
 
 // outputPath returns where a step in the delta writes its output fname.
@@ -120,6 +121,9 @@ func (d *deltaRun) record(ctx context.Context, i int, verdict deltaVerdict, reas
 		d.needsBase = append(d.needsBase, st.stale)
 	case deltaVerdictDelta:
 		st.inDelta = true
+		for _, out := range def.Outputs(ctx) {
+			d.deltaOutputs[out] = true
+		}
 		if !def.IsPhony() {
 			return d.relocation.addStepFiles(ctx, def)
 		}
@@ -257,7 +261,7 @@ func (d *deltaRun) wholeDirsIn(files []string) []string {
 // a file of the delta, or it lies in the parent directory of a file of the
 // delta that wholeDirOutputs lists.
 func (d *deltaRun) writtenByDelta(fname string) bool {
-	if writer, ok := d.membership.writers[fname]; ok && d.steps[writer].inDelta || d.relocation.isFile(fname) {
+	if d.deltaOutputs[fname] || d.relocation.isFile(fname) {
 		return true
 	}
 	for out := range d.wholeDirOutputs {

@@ -32,10 +32,13 @@ func startNinjaLoad(ctx context.Context, fname string, buildPath *build.Path) *n
 	return l
 }
 
-// wait returns the state of the Ninja files once the load has finished.
+// wait returns the state of the Ninja files once the load has finished,
+// and drops its own reference to it.
 func (l *ninjaLoad) wait() (*ninjautil.State, error) {
 	l.wg.Wait()
-	return l.nstate, l.err
+	nstate := l.nstate
+	l.nstate = nil
+	return nstate, l.err
 }
 
 // stop cancels the load, returns once the load has returned and drops what

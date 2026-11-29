@@ -109,6 +109,12 @@ type Graph interface {
 
 	// Filenames returns filenames of build manifest (all files loaded by build.ninja).
 	Filenames() []string
+
+	// KeepOnly drops what steps, the steps that the build runs, do not
+	// need, and returns the new target of each target that it keeps.
+	// It keeps the whole graph and returns false when one of steps reads
+	// the graph upstream of it.
+	KeepOnly(ctx context.Context, steps []StepDef) (map[Target]Target, bool)
 }
 
 // TargetError is an error of unknown target for build.

@@ -5,15 +5,12 @@
 package ninjautil
 
 import (
-	"hash/maphash"
 	"sync"
 	"testing"
 )
 
 func TestNodeMap(t *testing.T) {
-	nm := nodeMap{
-		seed: maphash.MakeSeed(),
-	}
+	nm := newNodeMap()
 
 	var wg sync.WaitGroup
 	wg.Add(100)

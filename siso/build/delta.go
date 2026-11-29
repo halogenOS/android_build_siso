@@ -262,6 +262,8 @@ type deltaRun struct {
 
 	// steps are the steps of membership, by the same indexes.
 	steps []deltaStep
+	// deltaOutputs are the outputs of the steps in the delta.
+	deltaOutputs map[string]bool
 	// needsBase are the steps that the base build has to build first,
 	// in the order of the walk.
 	needsBase []staleStep
@@ -309,6 +311,7 @@ func newDeltaRun(ctx context.Context, path *Path, hashFS *hashfs.HashFS, opts *D
 		relocation:      newRelocation(path.ExecRoot, hashFS.Base(), opts),
 		spellings:       newDirSpellings(ctx, path, opts),
 		membership:      newDeltaMembership(path, opts.variables),
+		deltaOutputs:    make(map[string]bool),
 		wholeDirOutputs: opts.wholeDirOutputs,
 		inputTime:       opts.inputTime,
 		explain:         explain,

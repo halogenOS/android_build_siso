@@ -548,7 +548,7 @@ func (b *Builder) Build(ctx context.Context, name string, args ...string) (err e
 		// if build finished earilier, we'll cancel the uploading
 		// since it would be better to finish build soon rather
 		// than waiting for uploading build.ninja.
-		go b.uploadBuildNinja(ctx)
+		go b.uploadBuildNinja(ctx, b.graph.Filenames())
 	}
 
 	// scheduling
@@ -933,10 +933,9 @@ loop:
 	return err
 }
 
-func (b *Builder) uploadBuildNinja(ctx context.Context) {
+func (b *Builder) uploadBuildNinja(ctx context.Context, filenames []string) {
 	started := time.Now()
-	inputs := b.graph.Filenames()
-	inputs = append(inputs, "args.gn")
+	inputs := append(filenames, "args.gn")
 	ents, err := b.hashFS.Entries(ctx, filepath.Join(b.path.ExecRoot, b.path.Dir), inputs)
 	if err != nil {
 		clog.Warningf(ctx, "failed to get build files entries: %v", err)

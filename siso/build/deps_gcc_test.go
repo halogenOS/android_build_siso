@@ -65,6 +65,8 @@ func (g fakeGraph) ReplaceBinding(name, value string) error {
 
 func (g fakeGraph) Filenames() []string { return []string{"build.ninja"} }
 
+func (fakeGraph) KeepOnly(context.Context, []StepDef) (map[Target]Target, bool) { return nil, false }
+
 func TestDepsGCCFixCmdInputs_ios(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("depsGCC is not used on windows")

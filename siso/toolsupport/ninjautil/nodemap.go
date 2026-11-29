@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"math"
+	"math/bits"
 	"sync/atomic"
 
 	"go.chromium.org/build/siso/o11y/clog"
@@ -30,14 +31,31 @@ const nodeMapArraySize = 1 << 23
 // Node are allocated by the slabs of localNodeMaps per goroutine.
 type nodeMap struct {
 	seed  maphash.Seed
-	nodes [nodeMapArraySize]atomic.Pointer[Node]
+	nodes []atomic.Pointer[Node]
 	n     atomic.Int64 // number of Node inserted.
 }
 
 func newNodeMap() *nodeMap {
+	return newNodeMapWithBuckets(nodeMapArraySize)
+}
+
+// newNodeMapFor returns a node map for numNodes nodes, with about twice
+// as many buckets, as nodeMapArraySize advises.
+func newNodeMapFor(numNodes int) *nodeMap {
+	return newNodeMapWithBuckets(1 << bits.Len(uint(2*numNodes)))
+}
+
+// newNodeMapWithBuckets returns a node map with buckets, a power of two.
+func newNodeMapWithBuckets(buckets int) *nodeMap {
 	return &nodeMap{
-		seed: maphash.MakeSeed(),
+		seed:  maphash.MakeSeed(),
+		nodes: make([]atomic.Pointer[Node], buckets),
 	}
+}
+
+// bucket returns the bucket of the nodes whose keys have the hash h.
+func (nm *nodeMap) bucket(h uint64) *atomic.Pointer[Node] {
+	return &nm.nodes[h&uint64(len(nm.nodes)-1)]
 }
 
 // localNodeMap is a node map for a chunk/goroutine,
@@ -71,7 +89,7 @@ func (lm *localNodeMap) new(key []byte) *Node {
 
 // node is used by localNodeMap.node to return *Node for key.
 func (nm *nodeMap) node(h uint64, key []byte, lm *localNodeMap) *Node {
-	slot := &nm.nodes[h&(nodeMapArraySize-1)]
+	slot := nm.bucket(h)
 	var newHead *Node
 	var search *Node
 	for {
@@ -100,7 +118,7 @@ func (nm *nodeMap) node(h uint64, key []byte, lm *localNodeMap) *Node {
 // lookup returns *Node for key if exists.
 func (nm *nodeMap) lookup(key string) (*Node, bool) {
 	h := maphash.String(nm.seed, key)
-	node := nm.nodes[h&(nodeMapArraySize-1)].Load()
+	node := nm.bucket(h).Load()
 	for node != nil {
 		if node.path == key {
 			return node, true
@@ -122,7 +140,7 @@ func (nm *nodeMap) freeze(ctx context.Context) ([]*Node, error) {
 	clog.Infof(ctx, "freeze bigmap")
 	maxDepth := 0
 	numBuckets := 0
-	for i := range nodeMapArraySize {
+	for i := range nm.nodes {
 		n := nm.nodes[i].Load()
 		if n == nil {
 			continue
@@ -138,6 +156,6 @@ func (nm *nodeMap) freeze(ctx context.Context) ([]*Node, error) {
 		}
 		maxDepth = max(depth, maxDepth)
 	}
-	clog.Infof(ctx, "nodes=%d buckets=%d (%d%%, max deps=%d) %d%% of %d", len(nodes), numBuckets, numBuckets*100/nodeMapArraySize, maxDepth, len(nodes)*100/nodeMapArraySize, nodeMapArraySize)
+	clog.Infof(ctx, "nodes=%d buckets=%d (%d%%, max deps=%d) %d%% of %d", len(nodes), numBuckets, numBuckets*100/len(nm.nodes), maxDepth, len(nodes)*100/len(nm.nodes), len(nm.nodes))
 	return nodes, nil
 }

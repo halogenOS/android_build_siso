@@ -286,6 +286,13 @@ func checkDepfile(ctx context.Context, b *Builder, step *Step) error {
 	return nil
 }
 
+// ChecksInputDeps reports whether steps check that the generated files
+// that their deps name are their inputs or inputs of the steps upstream of
+// them, which walks the graph upstream of each step.
+func ChecksInputDeps() bool {
+	return experiments.Enabled("check-deps", "") || experiments.Enabled("fail-on-bad-deps", "")
+}
+
 func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error {
 	// TODO: implement check that deps output (target in depfile "<target>: <dependencyList>") matches build graph's output.
 
@@ -343,7 +350,7 @@ func checkDeps(ctx context.Context, b *Builder, step *Step, deps []string) error
 		}
 		checkInputs = append(checkInputs, input)
 	}
-	if experiments.Enabled("check-deps", "") || experiments.Enabled("fail-on-bad-deps", "") {
+	if ChecksInputDeps() {
 		unknownBadDep, err := step.def.CheckInputDeps(ctx, checkInputs)
 		if err != nil {
 			clog.Warningf(ctx, "deps error: %v", err)
