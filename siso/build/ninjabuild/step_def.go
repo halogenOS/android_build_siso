@@ -115,6 +115,25 @@ func (er *edgeRule) ensure(ctx context.Context, globals *globals) (gotRule bool,
 	return true, rule, true
 }
 
+func (er *edgeRule) peekExpansion(ctx context.Context, globals *globals, checkConfig bool) (replace, accumulate, hasSolibs bool) {
+	hasSolibs = er.edge.Binding("solibs") != ""
+	er.mu.Lock()
+	checked := er.ruleChecked
+	if checked {
+		replace = er.replace
+		accumulate = er.accumulate
+	}
+	er.mu.Unlock()
+	if checked || !checkConfig {
+		return replace, accumulate, hasSolibs
+	}
+	r, a, pure := globals.stepConfig.lookupExpansion(ctx, globals.path, er.edge)
+	if !pure && !hasSolibs {
+		return false, false, false
+	}
+	return r, a, hasSolibs
+}
+
 var randReader = bufio.NewReader(rand.Reader)
 
 func (g *Graph) newStepDef(ctx context.Context, edge *ninjautil.Edge, next build.StepDef) *StepDef {
@@ -827,18 +846,6 @@ func (s *StepDef) expandLabels(ctx context.Context, inputs []string) []string {
 //   - Exclude by ExcludeInputPatterns.
 //     etc
 func (s *StepDef) ExpandedInputs(ctx context.Context) []string {
-	return s.expandInputs(ctx, func(er *edgeRule) (bool, bool) {
-		// check siso rule if it was not checked when input's step was skipped
-		er.ensure(ctx, s.globals)
-		return er.replace, er.accumulate
-	}, func(*ninjautil.Edge) {})
-}
-
-// expandInputs returns the expanded inputs of the step. checkRule returns
-// whether an edge rule that it reads replaces and accumulates inputs, and
-// visit receives each phony edge that it replaces by its inputs and the
-// edge of each edge rule that it reads.
-func (s *StepDef) expandInputs(ctx context.Context, checkRule func(*edgeRule) (replace, accumulate bool), visit func(*ninjautil.Edge)) []string {
 	ctx, span := trace.NewSpan(ctx, "stepdef-expanded-inputs")
 	defer span.Close(nil)
 
@@ -912,7 +919,7 @@ func (s *StepDef) expandInputs(ctx context.Context, checkRule func(*edgeRule) (r
 		// replace phony inputs here before ExpandInput,
 		// since ExpandInputs removes non-exist inputs.
 		p := globals.targetPath(inEdge.Outputs()[0])
-		inputs = replacePhony(ctx, globals, seen, p, inEdge, s.rule.Debug, visit, inputs)
+		inputs = replacePhony(ctx, globals, seen, p, inEdge, s.rule.Debug, inputs)
 	}
 
 	inputs = globals.stepConfig.ExpandInputs(ctx, globals.path, globals.hashFS, inputs)
@@ -930,25 +937,17 @@ func (s *StepDef) expandInputs(ctx context.Context, checkRule func(*edgeRule) (r
 			newInputs = append(newInputs, inputs[i])
 			continue
 		}
-		visit(er.edge)
-		replace, accumulate := checkRule(er)
+		// check siso rule if it was not checked when input's step was skipped
+		er.ensure(ctx, globals)
 		if s.rule.Debug {
 			solibs := 0
 			for range edgeSolibs(er.edge) {
 				solibs += 1
 			}
-			clog.Infof(ctx, "check edgeRule for %s inputs=%d solibs=%d replace=%t accumulate=%t", inputs[i], len(er.edge.Inputs()), solibs, replace, accumulate)
+			clog.Infof(ctx, "check edgeRule for %s inputs=%d solibs=%d replace=%t accumulate=%t", inputs[i], len(er.edge.Inputs()), solibs, er.replace, er.accumulate)
 		}
-		var ins []string
-		for _, in := range er.edge.Inputs() {
-			p := globals.targetPath(in)
-			if seen[p] {
-				continue
-			}
-			seen[p] = true
-			ins = append(ins, p)
-		}
-		if replace {
+		if er.replace {
+			ins := unseenEdgeInputs(globals, er.edge, seen)
 			if s.rule.Debug {
 				clog.Infof(ctx, "replace %q -> %q", inputs[i], ins)
 			}
@@ -978,9 +977,10 @@ func (s *StepDef) expandInputs(ctx context.Context, checkRule func(*edgeRule) (r
 			}
 			changed = true
 		}
-		if !accumulate {
+		if !er.accumulate {
 			continue
 		}
+		ins := unseenEdgeInputs(globals, er.edge, seen)
 		// when accumulate expands inputs/outputs.
 		edgeOuts := er.edge.Outputs()
 		if inputs[i] == globals.targetPath(edgeOuts[0]) {
@@ -1015,8 +1015,20 @@ func (s *StepDef) expandInputs(ctx context.Context, checkRule func(*edgeRule) (r
 	return inputs
 }
 
-func replacePhony(ctx context.Context, globals *globals, seen map[string]bool, target string, edge *ninjautil.Edge, debug bool, visit func(*ninjautil.Edge), inputs []string) []string {
-	visit(edge)
+func unseenEdgeInputs(globals *globals, edge *ninjautil.Edge, seen map[string]bool) []string {
+	var ins []string
+	for _, in := range edge.Inputs() {
+		p := globals.targetPath(in)
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		ins = append(ins, p)
+	}
+	return ins
+}
+
+func replacePhony(ctx context.Context, globals *globals, seen map[string]bool, target string, edge *ninjautil.Edge, debug bool, inputs []string) []string {
 	for _, in := range edge.Inputs() {
 		p := globals.targetPath(in)
 		if seen[p] {
@@ -1027,7 +1039,7 @@ func replacePhony(ctx context.Context, globals *globals, seen map[string]bool, t
 			clog.Infof(ctx, "input from ninja(phony): %s -> %s", target, p)
 		}
 		if inEdge, ok := in.InEdge(); ok && inEdge.IsPhony() {
-			inputs = replacePhony(ctx, globals, seen, p, inEdge, debug, visit, inputs)
+			inputs = replacePhony(ctx, globals, seen, p, inEdge, debug, inputs)
 			continue
 		}
 		inputs = append(inputs, p)

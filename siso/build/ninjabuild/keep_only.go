@@ -18,15 +18,16 @@ var _ build.Graph = (*Graph)(nil)
 // delta build. It keeps the edges of the steps and of the steps that
 // needed them, which their backtraces name, and the edges that the
 // expanded inputs of the steps read: the phony edges that their inputs go
-// through, and the edges whose edge rules an expansion may read in any
-// order of the rule checks. It keeps
-// the whole graph when a step reads the graph upstream of it, or when a
-// step is not a step of g. After it, only steps relocated by a delta build
-// run, which read relocatedDeps.
+// through, and the edges whose edge rules replace, accumulate, or add
+// solibs to inputs. It keeps the whole graph when a step reads the graph
+// upstream of it, or when a step is not a step of g. After it, only steps
+// relocated by a delta build run, which read relocatedDeps.
 func (g *Graph) KeepOnly(ctx context.Context, steps []build.StepDef) (map[build.Target]build.Target, bool) {
+	if build.ChecksInputDeps() {
+		clog.Infof(ctx, "keep the whole graph, as deps are checked against it")
+		return nil, false
+	}
 	defs := make([]*StepDef, len(steps))
-	var commands []*StepDef
-	checksInputDeps := build.ChecksInputDeps()
 	for i, step := range steps {
 		def, ok := step.(*StepDef)
 		if !ok {
@@ -34,33 +35,26 @@ func (g *Graph) KeepOnly(ctx context.Context, steps []build.StepDef) (map[build.
 			return nil, false
 		}
 		defs[i] = def
-		if def.edge.IsPhony() {
-			continue
-		}
-		rule, _ := g.globals.stepConfig.Lookup(ctx, g.globals.path, def.edge)
-		if checksInputDeps || rule.IndirectInputs.enabled() {
-			clog.Infof(ctx, "keep the whole graph, as %s reads the graph upstream of it: indirect inputs %t, deps checked against it %t", def.FirstOutput(), rule.IndirectInputs.enabled(), checksInputDeps)
-			return nil, false
-		}
-		// The step runs with the rule of the config, or with no rule
-		// when the check of another step dropped its edge rule first.
-		withRule := *def
-		withRule.rule = rule
-		commands = append(commands, def, &withRule)
 	}
 	kept, notInGraph := collectNextChains(defs)
 	if notInGraph != nil {
 		clog.Infof(ctx, "keep the whole graph, as the step of %s that needs a step of the delta is a %T, not a step of the Ninja graph", notInGraph.FirstOutput(), notInGraph)
 		return nil, false
 	}
-	needed := edgeSet{has: make(map[*ninjautil.Edge]bool)}
-	for _, def := range kept {
-		needed.add(def.edge)
+	var commands []*StepDef
+	for _, def := range defs {
+		if def.edge.IsPhony() {
+			continue
+		}
+		def.EnsureRule(ctx)
+		if def.rule.IndirectInputs.enabled() {
+			clog.Infof(ctx, "keep the whole graph, as %s reads the graph upstream of it: indirect inputs true", def.FirstOutput())
+			return nil, false
+		}
+		commands = append(commands, def)
 	}
-	for _, command := range commands {
-		command.expandInputs(ctx, accumulateEveryRule, needed.add)
-	}
-	nstate, edgeCopies, nodeCopies := g.globals.nstate.Subgraph(needed.edges)
+	needed := collectNeededEdges(ctx, g.globals, kept, commands)
+	nstate, edgeCopies, nodeCopies := g.globals.nstate.Subgraph(needed)
 	for _, def := range kept {
 		def.edge = edgeCopies[def.edge]
 		def.deps, def.deperr = nil, nil
@@ -72,6 +66,107 @@ func (g *Graph) KeepOnly(ctx context.Context, steps []build.StepDef) (map[build.
 		newTargets[build.Target(node.ID())] = build.Target(copied.ID())
 	}
 	return newTargets, true
+}
+
+func collectNeededEdges(ctx context.Context, globals *globals, kept, commands []*StepDef) []*ninjautil.Edge {
+	walk := &expandedInputWalk{
+		globals:         globals,
+		needed:          edgeSet{has: make(map[*ninjautil.Edge]bool)},
+		checkEdgeRules:  globals.stepConfig.hasReplaceOrAccumulate(),
+		visitedPhony:    make(map[*ninjautil.Edge]bool),
+		visitedPath:     make(map[string]bool),
+		visitedEdgeRule: make(map[*edgeRule]bool),
+	}
+	for _, def := range kept {
+		walk.needed.add(def.edge)
+	}
+	for _, def := range commands {
+		walk.addStepSeeds(ctx, def)
+	}
+	for _, p := range globals.stepConfig.expandInputDepPaths(ctx, globals.path, walk.seedPaths) {
+		walk.enqueuePath(p)
+	}
+	walk.expandEdgeRules(ctx)
+	return walk.needed.edges
+}
+
+type expandedInputWalk struct {
+	globals         *globals
+	needed          edgeSet
+	checkEdgeRules  bool
+	visitedPhony    map[*ninjautil.Edge]bool
+	visitedPath     map[string]bool
+	visitedEdgeRule map[*edgeRule]bool
+	seedPaths       []string
+	pathQueue       []string
+}
+
+func (w *expandedInputWalk) addStepSeeds(ctx context.Context, def *StepDef) {
+	for _, in := range def.edge.Inputs() {
+		if inEdge, ok := in.InEdge(); ok && inEdge.IsPhony() {
+			w.walkPhony(inEdge)
+			continue
+		}
+		w.seedPaths = append(w.seedPaths, w.globals.targetPath(in))
+	}
+	for solib := range edgeSolibs(def.edge) {
+		w.seedPaths = append(w.seedPaths, w.globals.path.MaybeFromWD(ctx, solib))
+	}
+	w.seedPaths = append(w.seedPaths, def.rule.Inputs...)
+}
+
+func (w *expandedInputWalk) walkPhony(edge *ninjautil.Edge) {
+	if w.visitedPhony[edge] {
+		return
+	}
+	w.visitedPhony[edge] = true
+	w.needed.add(edge)
+	for _, in := range edge.Inputs() {
+		if inEdge, ok := in.InEdge(); ok && inEdge.IsPhony() {
+			w.walkPhony(inEdge)
+			continue
+		}
+		w.seedPaths = append(w.seedPaths, w.globals.targetPath(in))
+	}
+}
+
+func (w *expandedInputWalk) enqueuePath(p string) {
+	if w.visitedPath[p] {
+		return
+	}
+	w.visitedPath[p] = true
+	w.pathQueue = append(w.pathQueue, p)
+}
+
+func (w *expandedInputWalk) expandEdgeRules(ctx context.Context) {
+	globals := w.globals
+	for i := 0; i < len(w.pathQueue); i++ {
+		inpath := globals.path.MaybeToWD(ctx, w.pathQueue[i])
+		innode, ok := globals.nstate.LookupNodeByPath(inpath)
+		if !ok {
+			continue
+		}
+		er := globals.edgeRules[innode.ID()].get()
+		if er == nil || w.visitedEdgeRule[er] {
+			continue
+		}
+		w.visitedEdgeRule[er] = true
+		replace, accumulate, hasSolibs := er.peekExpansion(ctx, globals, w.checkEdgeRules)
+		if !replace && !accumulate && !hasSolibs {
+			continue
+		}
+		w.needed.add(er.edge)
+		if replace || accumulate {
+			for _, in := range er.edge.Inputs() {
+				w.enqueuePath(globals.targetPath(in))
+			}
+		}
+		if !replace && hasSolibs {
+			for in := range edgeSolibs(er.edge) {
+				w.enqueuePath(globals.path.MaybeFromWD(ctx, in))
+			}
+		}
+	}
 }
 
 // collectNextChains returns steps and the steps that needed them in turn,
@@ -109,13 +204,6 @@ func (s *edgeSet) add(edge *ninjautil.Edge) {
 	}
 	s.has[edge] = true
 	s.edges = append(s.edges, edge)
-}
-
-// accumulateEveryRule lets every edge rule that an expansion reads
-// accumulate inputs, so the expansion adds the inputs of each one, which
-// an expansion at run time may reach in any order of the rule checks.
-func accumulateEveryRule(*edgeRule) (replace, accumulate bool) {
-	return false, true
 }
 
 // switchToSubgraph makes g use nstate, which holds edgeCopies, the copies
@@ -156,8 +244,8 @@ func (g *globals) switchToSubgraph(ctx context.Context, nstate *ninjautil.State,
 // the copies.
 func rekeyToCopies[V any](m map[*ninjautil.Edge]V, copies map[*ninjautil.Edge]*ninjautil.Edge) map[*ninjautil.Edge]V {
 	kept := make(map[*ninjautil.Edge]V)
-	for edge, v := range m {
-		if copied, ok := copies[edge]; ok {
+	for edge, copied := range copies {
+		if v, ok := m[edge]; ok {
 			kept[copied] = v
 		}
 	}

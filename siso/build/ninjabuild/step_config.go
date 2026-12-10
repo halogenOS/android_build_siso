@@ -353,14 +353,20 @@ func toConfigPath(p *build.Path, path string) string {
 	return path
 }
 
-// Lookup returns a step rule for the edge.
-func (sc StepConfig) Lookup(ctx context.Context, bpath *build.Path, edge *ninjautil.Edge) (StepRule, bool) {
+type edgeMatchKey struct {
+	actionName string
+	out        string
+	outConfig  string
+	command    string
+	args0      string
+}
+
+func makeEdgeMatchKey(ctx context.Context, bpath *build.Path, edge *ninjautil.Edge) edgeMatchKey {
 	var out, outConfig string
 	if len(edge.Outputs()) > 0 {
 		out = bpath.MaybeFromWD(ctx, edge.Outputs()[0].Path())
 		outConfig = toConfigPath(bpath, out)
 	}
-	actionName := edge.RuleName()
 	command := edge.RawBinding("command")
 	args0, args, ok := strings.Cut(command, " ")
 	// ptyhon3.exe may be absolute path in depot_tools, but
@@ -375,104 +381,132 @@ func (sc StepConfig) Lookup(ctx context.Context, bpath *build.Path, edge *ninjau
 			// TODO(b/277532415): preserve quote of args0?
 		}
 	}
-	if log.V(1) {
-		clog.Infof(ctx, "lookup action:%s out:%s args0:%s", actionName, out, args0)
+	return edgeMatchKey{
+		actionName: edge.RuleName(),
+		out:        out,
+		outConfig:  outConfig,
+		command:    command,
+		args0:      args0,
 	}
+}
 
-loop:
+func (sc StepConfig) matchRule(key edgeMatchKey) (*StepRule, bool) {
 	for _, c := range sc.Rules {
-		if c.actionRE != nil {
-			matched := c.actionRE.MatchString(actionName)
-			if !matched {
-				continue loop
-			}
+		if c.actionRE != nil && !c.actionRE.MatchString(key.actionName) {
+			continue
 		}
-		if len(c.ActionOuts) > 0 {
-			match := slices.Contains(c.ActionOuts, outConfig)
-			if !match {
-				continue loop
-			}
+		if len(c.ActionOuts) > 0 && !slices.Contains(c.ActionOuts, key.outConfig) {
+			continue
 		}
-		if c.CommandPrefix != "" {
-			match := false
-			if strings.HasPrefix(command, c.CommandPrefix) {
-				match = true
-			}
-			// TODO(ukai): evaluate command if command prefix is longer than initial literal?
-			if !match {
-				continue loop
-			}
+		// TODO(ukai): evaluate command if command prefix is longer than initial literal?
+		if c.CommandPrefix != "" && !strings.HasPrefix(key.command, c.CommandPrefix) {
+			continue
 		}
-
-		rule := *c
-		rule.actionRE = nil
-		opt := rule.OutputsMap[outConfig]
-		if rule.Remote {
-			if len(rule.Platform) == 0 {
-				rule.Platform = make(map[string]string)
-			}
-			ref := "default"
-			if opt.PlatformRef != "" {
-				ref = opt.PlatformRef
-			} else if rule.PlatformRef != "" {
-				ref = rule.PlatformRef
-			}
-			p := sc.Platforms[ref]
-			for k, v := range p {
-				if _, ok := rule.Platform[k]; !ok {
-					rule.Platform[k] = v
-				}
-			}
-			if rule.InputRootAbsolutePath {
-				rule.Platform["InputRootAbsolutePath"] = bpath.ExecRoot
-			}
-		}
-
-		if bool(log.V(1)) || rule.Debug {
-			clog.Infof(ctx, "hit %s actionName:%q out:%q args0:%q -> action_name:%q action_outs:%q command:%q inputs:%d+%d outputs:%d+%d output-local:%t platform:%v + %v replace:%t accumulate:%t", rule.Name, actionName, outConfig, args0, rule.ActionName, rule.ActionOuts, rule.CommandPrefix, len(rule.Inputs), len(opt.Inputs), len(rule.Outputs), len(opt.Outputs), rule.OutputLocal, rule.Platform, opt.Platform, rule.Replace, rule.Accumulate)
-		}
-
-		inputs := make([]string, 0, len(rule.Inputs)+len(opt.Inputs))
-		inputs = append(inputs, rule.Inputs...)
-		inputs = append(inputs, opt.Inputs...)
-		for i := range inputs {
-			inputs[i] = fromConfigPath(ctx, bpath, inputs[i])
-		}
-		rule.Inputs = inputs
-		if len(rule.RemoteInputs) > 0 {
-			m := make(map[string]string)
-			for k, v := range rule.RemoteInputs {
-				k = fromConfigPath(ctx, bpath, k)
-				v = fromConfigPath(ctx, bpath, v)
-				m[k] = v
-			}
-			rule.RemoteInputs = m
-		}
-		outputs := make([]string, 0, len(rule.Outputs)+len(opt.Outputs))
-		outputs = append(outputs, rule.Outputs...)
-		outputs = append(outputs, opt.Outputs...)
-		for i := range outputs {
-			outputs[i] = fromConfigPath(ctx, bpath, outputs[i])
-		}
-		rule.Outputs = outputs
-
-		for i := range rule.AuxiliaryLogOutputFiles {
-			rule.AuxiliaryLogOutputFiles[i] = fromConfigPath(ctx, bpath, rule.AuxiliaryLogOutputFiles[i])
-		}
-		for i := range rule.AuxiliaryLogOutputDirs {
-			rule.AuxiliaryLogOutputDirs[i] = fromConfigPath(ctx, bpath, rule.AuxiliaryLogOutputDirs[i])
-		}
-
-		if len(opt.Platform) > 0 {
-			if len(rule.Platform) == 0 {
-				rule.Platform = make(map[string]string)
-			}
-			maps.Copy(rule.Platform, opt.Platform)
-		}
-		return rule, !c.Impure
+		return c, true
 	}
-	clog.Infof(ctx, "miss actionName:%q out:%q args0:%q", actionName, out, args0)
-	return StepRule{}, false
+	return nil, false
+}
+
+func (sc StepConfig) hasReplaceOrAccumulate() bool {
+	for _, c := range sc.Rules {
+		if c.Replace || c.Accumulate {
+			return true
+		}
+	}
+	return false
+}
+
+func (sc StepConfig) lookupExpansion(ctx context.Context, bpath *build.Path, edge *ninjautil.Edge) (replace, accumulate, pure bool) {
+	if len(sc.Rules) == 0 {
+		return false, false, false
+	}
+	c, ok := sc.matchRule(makeEdgeMatchKey(ctx, bpath, edge))
+	if !ok {
+		return false, false, false
+	}
+	return c.Replace, c.Accumulate, !c.Impure
+}
+
+// Lookup returns a step rule for the edge.
+func (sc StepConfig) Lookup(ctx context.Context, bpath *build.Path, edge *ninjautil.Edge) (StepRule, bool) {
+	if len(sc.Rules) == 0 {
+		return StepRule{}, false
+	}
+	key := makeEdgeMatchKey(ctx, bpath, edge)
+	if log.V(1) {
+		clog.Infof(ctx, "lookup action:%s out:%s args0:%s", key.actionName, key.out, key.args0)
+	}
+	c, ok := sc.matchRule(key)
+	if !ok {
+		clog.Infof(ctx, "miss actionName:%q out:%q args0:%q", key.actionName, key.out, key.args0)
+		return StepRule{}, false
+	}
+	rule := *c
+	rule.actionRE = nil
+	opt := rule.OutputsMap[key.outConfig]
+	if rule.Remote {
+		if len(rule.Platform) == 0 {
+			rule.Platform = make(map[string]string)
+		}
+		ref := "default"
+		if opt.PlatformRef != "" {
+			ref = opt.PlatformRef
+		} else if rule.PlatformRef != "" {
+			ref = rule.PlatformRef
+		}
+		p := sc.Platforms[ref]
+		for k, v := range p {
+			if _, ok := rule.Platform[k]; !ok {
+				rule.Platform[k] = v
+			}
+		}
+		if rule.InputRootAbsolutePath {
+			rule.Platform["InputRootAbsolutePath"] = bpath.ExecRoot
+		}
+	}
+
+	if bool(log.V(1)) || rule.Debug {
+		clog.Infof(ctx, "hit %s actionName:%q out:%q args0:%q -> action_name:%q action_outs:%q command:%q inputs:%d+%d outputs:%d+%d output-local:%t platform:%v + %v replace:%t accumulate:%t", rule.Name, key.actionName, key.outConfig, key.args0, rule.ActionName, rule.ActionOuts, rule.CommandPrefix, len(rule.Inputs), len(opt.Inputs), len(rule.Outputs), len(opt.Outputs), rule.OutputLocal, rule.Platform, opt.Platform, rule.Replace, rule.Accumulate)
+	}
+
+	inputs := make([]string, 0, len(rule.Inputs)+len(opt.Inputs))
+	inputs = append(inputs, rule.Inputs...)
+	inputs = append(inputs, opt.Inputs...)
+	for i := range inputs {
+		inputs[i] = fromConfigPath(ctx, bpath, inputs[i])
+	}
+	rule.Inputs = inputs
+	if len(rule.RemoteInputs) > 0 {
+		m := make(map[string]string)
+		for k, v := range rule.RemoteInputs {
+			k = fromConfigPath(ctx, bpath, k)
+			v = fromConfigPath(ctx, bpath, v)
+			m[k] = v
+		}
+		rule.RemoteInputs = m
+	}
+	outputs := make([]string, 0, len(rule.Outputs)+len(opt.Outputs))
+	outputs = append(outputs, rule.Outputs...)
+	outputs = append(outputs, opt.Outputs...)
+	for i := range outputs {
+		outputs[i] = fromConfigPath(ctx, bpath, outputs[i])
+	}
+	rule.Outputs = outputs
+
+	for i := range rule.AuxiliaryLogOutputFiles {
+		rule.AuxiliaryLogOutputFiles[i] = fromConfigPath(ctx, bpath, rule.AuxiliaryLogOutputFiles[i])
+	}
+	for i := range rule.AuxiliaryLogOutputDirs {
+		rule.AuxiliaryLogOutputDirs[i] = fromConfigPath(ctx, bpath, rule.AuxiliaryLogOutputDirs[i])
+	}
+
+	if len(opt.Platform) > 0 {
+		if len(rule.Platform) == 0 {
+			rule.Platform = make(map[string]string)
+		}
+		maps.Copy(rule.Platform, opt.Platform)
+	}
+	return rule, !c.Impure
 }
 
 type depPathPair struct{ dep, path string }
@@ -525,5 +559,35 @@ func (sc StepConfig) ExpandInputs(ctx context.Context, p *build.Path, hashFS *ha
 		}
 	}
 	sort.Strings(expanded)
+	return expanded
+}
+
+func (sc StepConfig) expandInputDepPaths(ctx context.Context, p *build.Path, seeds []string) []string {
+	seen := make(map[string]bool, len(seeds))
+	queue := make([]string, 0, len(seeds))
+	enqueue := func(path string) {
+		if seen[path] {
+			return
+		}
+		seen[path] = true
+		queue = append(queue, path)
+	}
+	for _, seed := range seeds {
+		enqueue(seed)
+	}
+	expanded := make([]string, 0, len(queue))
+	for i := 0; i < len(queue); i++ {
+		path := queue[i]
+		if !strings.Contains(path, ":") {
+			expanded = append(expanded, filepath.ToSlash(path))
+		}
+		if len(sc.InputDeps) == 0 {
+			continue
+		}
+		cpath := toConfigPath(p, path)
+		for _, dep := range sc.InputDeps[cpath] {
+			enqueue(fromConfigPath(ctx, p, dep))
+		}
+	}
 	return expanded
 }
