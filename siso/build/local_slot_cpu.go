@@ -50,26 +50,22 @@ func (m slotMeasurement) tasksPerStep() (float64, bool) {
 // them: a step that computes runs as at least one task.
 const oneTaskPerStep = 1
 
-// usableCPUs returns the CPUs that the steps could use during the
-// reading: the CPUs they used and the idle CPUs usable by the build.
-func (m slotMeasurement) usableCPUs() float64 {
-	return m.cpu.Used + m.cpu.Spare
-}
-
 // tasksPerExpectedCPU returns the runnable tasks per CPU expected for the
 // running steps, which turns the CPUs expected for a step into the tasks
-// that the reading shows for it. It is 1 where no CPUs were expected.
+// that the reading shows for it. It is 1 where no CPUs were expected or no
+// runnable tasks were measured.
 func (m slotMeasurement) tasksPerExpectedCPU() float64 {
-	if m.expected <= 0 {
+	runnable := m.runnableTasks()
+	if m.expected <= 0 || runnable <= 0 {
 		return 1
 	}
-	return m.runnableTasks() / m.expected
+	return runnable / m.expected
 }
 
 // watchCPU sizes the slots by the CPU readings until stop is closed. The
-// kernel reports no event for idle CPUs, so it wakes on a timer, after the
-// time given by readingInterval. The first snapshot read without a
-// failure starts the readings.
+// kernel reports no event for CPU load changes, so it wakes on a timer,
+// after the time given by readingInterval. The first snapshot read without
+// a failure starts the readings.
 func (s *localSlotSizer) watchCPU(ctx context.Context, stop <-chan struct{}) {
 	var last *slotSnapshot
 	wake := time.NewTimer(0)
@@ -103,16 +99,19 @@ func (s *localSlotSizer) watchCPU(ctx context.Context, stop <-chan struct{}) {
 	}
 }
 
-// readingInterval returns the shortest time over which the idle CPUs read
-// are exact to the tasks that a step without a record counts with, so that
-// a reading shows whether such a step fits. Those tasks count as at least
-// one task, the least a step that computes runs as, so the interval is at
-// most the idle resolution. They count as at most the CPUs usable by the
-// build, as Spare counts at most those, so a reading exact to more than
-// those shows nothing.
+// minReadingInterval bounds how often watchCPU reads CPU usage and walks
+// cgroup task schedstats so per-thread /proc walks stay bounded even when
+// steps spawn many threads.
+const minReadingInterval = 100 * time.Millisecond
+
+// readingInterval returns how long watchCPU waits between CPU readings.
+// It scales the CPU counter resolution inversely with the tasks expected
+// for a step without a record (clamped to [1, CPUs()]), floored at
+// minReadingInterval so readings react faster when steps spawn multiple
+// tasks without polling excessively.
 func (s *localSlotSizer) readingInterval() time.Duration {
-	tasks := min(max(s.estimates.cpu.forUnrecordedStep(), oneTaskPerStep), s.reader.CPUs())
-	return time.Duration(float64(s.reader.IdleResolution()) / tasks)
+	tasks := max(min(s.estimates.cpu.forUnrecordedStep(), s.reader.CPUs()), oneTaskPerStep)
+	return max(time.Duration(float64(s.reader.CPUResolution())/tasks), minReadingInterval)
 }
 
 // fitToCPU makes measured the reading that the slots are sized by, and
@@ -149,7 +148,7 @@ func (s *localSlotSizer) measureBetween(start, end slotSnapshot) slotMeasurement
 
 // cpuRoomAfter returns the CPUs left for the steps that get a slot next,
 // after the steps of held, the tickets for the slots in use. It starts from
-// the CPUs usable in the latest reading, and subtracts the CPUs expected for
+// the CPUs available to this process, and subtracts the CPUs expected for
 // each step of held: when it started, or else the estimate of the step. It
 // returns nil without a reading, as the CPUs set no limit then, and the
 // slots are at most the start count, as ceiling describes. s.mu must be
@@ -158,7 +157,7 @@ func (s *localSlotSizer) cpuRoomAfter(held []*slotTicket) *cpuRoom {
 	if s.reading == nil {
 		return nil
 	}
-	r := &cpuRoom{left: s.reading.usableCPUs(), tasksPerCPU: s.reading.tasksPerExpectedCPU(), estimates: &s.estimates.cpu}
+	r := &cpuRoom{left: s.reader.CPUs(), tasksPerCPU: s.reading.tasksPerExpectedCPU(), estimates: &s.estimates.cpu}
 	for _, t := range held {
 		if t.running == nil {
 			r.take(t.step)

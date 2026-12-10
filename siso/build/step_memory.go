@@ -5,23 +5,128 @@ package build
 
 import (
 	"math"
+	"math/bits"
 	"slices"
 
 	"go.chromium.org/build/siso/machineresources"
 	"go.chromium.org/build/siso/stepcgroup"
 )
 
+// uint128 is an exact 128-bit unsigned integer used to accumulate sums of
+// squared byte peaks without floating-point drift or overflow.
+type uint128 struct {
+	hi, lo uint64
+}
+
+func square64(v uint64) uint128 {
+	hi, lo := bits.Mul64(v, v)
+	return uint128{hi: hi, lo: lo}
+}
+
+func (u uint128) add(o uint128) uint128 {
+	lo, carry := bits.Add64(u.lo, o.lo, 0)
+	hi, overflow := bits.Add64(u.hi, o.hi, carry)
+	if overflow != 0 {
+		return uint128{hi: math.MaxUint64, lo: math.MaxUint64}
+	}
+	return uint128{hi: hi, lo: lo}
+}
+
+func (u uint128) sub(o uint128) uint128 {
+	lo, borrow := bits.Sub64(u.lo, o.lo, 0)
+	hi, underflow := bits.Sub64(u.hi, o.hi, borrow)
+	if underflow != 0 {
+		return uint128{}
+	}
+	return uint128{hi: hi, lo: lo}
+}
+
+func (u uint128) div(d uint64) (q uint128, rem uint64) {
+	q.hi, rem = bits.Div64(0, u.hi, d)
+	q.lo, rem = bits.Div64(rem, u.lo, d)
+	return q, rem
+}
+
+func (u uint128) bitLen() int {
+	if u.hi > 0 {
+		return 64 + bits.Len64(u.hi)
+	}
+	return bits.Len64(u.lo)
+}
+
+// peakRMS tracks the exact sum of squared peaks and count for a set of
+// steps, yielding the root-mean-square estimate. RMS is at least the mean
+// and at most the max, increases with spread across peaks, and equals the
+// peak when all peaks match.
+type peakRMS struct {
+	sumSq uint128
+	count uint64
+}
+
+func (a peakRMS) plus(peak machineresources.Bytes) peakRMS {
+	return peakRMS{sumSq: a.sumSq.add(square64(uint64(peak))), count: a.count + 1}
+}
+
+func (a peakRMS) minus(peak machineresources.Bytes) peakRMS {
+	if a.count == 0 {
+		return peakRMS{}
+	}
+	return peakRMS{sumSq: a.sumSq.sub(square64(uint64(peak))), count: a.count - 1}
+}
+
+// rms returns the ceiling of the root-mean-square of the peaks in a, or 0
+// where a has no peaks.
+func (a peakRMS) rms() machineresources.Bytes {
+	if a.count == 0 {
+		return 0
+	}
+	q, rem := a.sumSq.div(a.count)
+	bl := q.bitLen()
+	if bl == 0 {
+		if rem > 0 {
+			return 1
+		}
+		return 0
+	}
+	var r uint64
+	for bit := (bl+1)/2 - 1; bit >= 0; bit-- {
+		cand := r | (uint64(1) << bit)
+		sq := square64(cand)
+		if sq.hi < q.hi || (sq.hi == q.hi && sq.lo <= q.lo) {
+			r = cand
+		}
+	}
+	sq := square64(r)
+	if (sq.hi != q.hi || sq.lo != q.lo || rem != 0) && r < math.MaxUint64 {
+		r++
+	}
+	return machineresources.Bytes(r)
+}
+
+// stepPeak records a step's peak memory together with the command whose
+// accumulator holds it.
+type stepPeak struct {
+	command CommandDigest
+	peak    machineresources.Bytes
+}
+
 // stepEstimates estimates the memory that local steps need. The estimate of
 // a step is the most memory that the step used when it last ran, in this
 // build or in an earlier one. A step without one gets the estimate of its
-// command: the most memory that a step running the same command on other
-// files used, in this build or when it last ran before. A step of a command
-// without an estimate gets the largest estimate of any command.
+// command: the root-mean-square of the recorded peaks of steps running the
+// same command on other files. A step of a command without an estimate gets
+// the root-mean-square of all recorded step peaks.
 type stepEstimates struct {
-	// peaks are the most memory that each step used when it last ran, and
-	// the estimate of each command.
-	peaks stepIndex[machineresources.Bytes]
-	// largest is the largest estimate of any command.
+	// steps are the most memory that each step used when it last ran, with
+	// the command whose RMS accumulator includes it.
+	steps map[StepOutput]stepPeak
+	// byCommand is the sum of squared peaks and count for each command.
+	byCommand map[CommandDigest]peakRMS
+	// total is the sum of squared peaks and count across all recorded
+	// steps.
+	total peakRMS
+	// largest is the largest peak set so far, an upper bound used for
+	// pre-created free slots that any arriving step may take unchecked.
 	largest machineresources.Bytes
 	// smallest is the smallest peak set so far, a lower bound of every
 	// estimate. It is only ever lowered, and it is the largest value of
@@ -180,8 +285,9 @@ func (b *memoryBudget) take(ticket *slotTicket, place slotPlace) {
 }
 
 // takeComing subtracts the estimate for a step still to come, and returns
-// whether it fits. The step counts at the largest estimate, as it may run
-// any command.
+// whether it fits. A pre-created free slot can be taken unchecked by any
+// arriving step (including the largest step in the build), so it counts at
+// the largest recorded peak.
 func (b *memoryBudget) takeComing() bool {
 	e := b.estimates.largest
 	limited := b.hold.limitsComing()
@@ -271,56 +377,83 @@ func (h *memoryHold) endAbove(ceiling machineresources.Bytes, estimates *stepEst
 
 // newStepEstimates returns the estimates that start from the peaks that
 // steps used when they last ran in earlier builds. The estimate of each
-// command starts at the largest peak of the steps that run it.
+// command starts at the root-mean-square peak of the steps that run it.
 func newStepEstimates(recorded []recordedStep) stepEstimates {
 	e := stepEstimates{
-		peaks:    newStepIndex[machineresources.Bytes](),
-		smallest: math.MaxUint64,
+		steps:     make(map[StepOutput]stepPeak),
+		byCommand: make(map[CommandDigest]peakRMS),
+		smallest:  math.MaxUint64,
 	}
 	for _, r := range recorded {
-		if r.usage.peak == nil {
+		if r.usage.peak == nil || *r.usage.peak == 0 {
 			continue
 		}
-		e.peaks.steps[r.step.output] = *r.usage.peak
-		e.raiseCommand(r.step.command, *r.usage.peak)
+		e.record(r.step, *r.usage.peak)
 	}
 	return e
 }
 
-// raiseCommand raises the estimate of command to peak. Every peak set
-// passes here, so it also lowers the smallest peak.
-func (e *stepEstimates) raiseCommand(command CommandDigest, peak machineresources.Bytes) {
-	e.smallest = min(e.smallest, peak)
-	if peak > e.peaks.byCommand[command] {
-		e.peaks.byCommand[command] = peak
-		e.largest = max(e.largest, peak)
+// record sets peak as the recorded peak of step, in place of the peak
+// before it, updating the RMS accumulators for its command and overall,
+// and updating largest and smallest.
+func (e *stepEstimates) record(step slotStep, peak machineresources.Bytes) {
+	if prev, ok := e.steps[step.output]; ok {
+		prevCmd := e.byCommand[prev.command].minus(prev.peak)
+		if prevCmd.count == 0 {
+			delete(e.byCommand, prev.command)
+		} else {
+			e.byCommand[prev.command] = prevCmd
+		}
+		e.total = e.total.minus(prev.peak)
 	}
+	e.byCommand[step.command] = e.byCommand[step.command].plus(peak)
+	e.total = e.total.plus(peak)
+	e.steps[step.output] = stepPeak{command: step.command, peak: peak}
+	e.largest = max(e.largest, peak)
+	e.smallest = min(e.smallest, peak)
+}
+
+// hasEstimates reports whether any step peak has been recorded.
+func (e *stepEstimates) hasEstimates() bool {
+	return e.total.count > 0
+}
+
+// unrecorded returns the estimate of a step of a command without a
+// recorded peak: the root-mean-square of all recorded step peaks.
+func (e *stepEstimates) unrecorded() machineresources.Bytes {
+	return e.total.rms()
 }
 
 // estimate returns the estimate of step.
 func (e *stepEstimates) estimate(step slotStep) machineresources.Bytes {
-	if p, ok := e.peaks.lookup(step); ok {
-		return p
+	if sp, ok := e.steps[step.output]; ok {
+		return sp.peak
 	}
-	return e.largest
+	if cmd, ok := e.byCommand[step.command]; ok {
+		return cmd.rms()
+	}
+	return e.unrecorded()
 }
 
 // measured sets the most memory that step used in a run, and returns the
-// peak recorded for the step and true when it changed. The peak of a
-// completed run replaces the recorded peak. The peak of a run that did not
-// complete only raises the recorded peak and the estimate of the command, as
-// the step may need more when it runs to the end.
+// peak recorded for the step and true when it changed. A zero peak is
+// ignored. The peak of a completed run replaces any recorded peak and
+// updates the RMS estimates for its command and overall. The peak of an
+// incomplete run records the peak if none was recorded yet or raises an
+// already-recorded peak, as an incomplete run may not have reached its
+// full memory use.
 func (e *stepEstimates) measured(step slotStep, peak machineresources.Bytes, completed bool) (machineresources.Bytes, bool) {
-	e.raiseCommand(step.command, peak)
-	recorded, ok := e.peaks.steps[step.output]
-	unchanged := peak == recorded
-	if !completed {
-		unchanged = !ok || peak <= recorded
+	prev, ok := e.steps[step.output]
+	if peak == 0 {
+		return prev.peak, false
 	}
-	if unchanged {
-		return recorded, false
+	if ok && peak == prev.peak {
+		return prev.peak, false
 	}
-	e.peaks.steps[step.output] = peak
+	if !completed && ok && peak <= prev.peak {
+		return prev.peak, false
+	}
+	e.record(step, peak)
 	return peak, true
 }
 
@@ -343,7 +476,7 @@ func newFirstStepGate() firstStepGate {
 // estimate and step gets nil, it is the first step of that command to run,
 // for which await returns true. That step must call done once it finished.
 func (g *firstStepGate) await(step slotStep, estimates *stepEstimates) (<-chan struct{}, bool) {
-	if _, ok := estimates.peaks.byCommand[step.command]; ok {
+	if _, ok := estimates.byCommand[step.command]; ok {
 		return nil, false
 	}
 	if done, ok := g.firstSteps[step.command]; ok {

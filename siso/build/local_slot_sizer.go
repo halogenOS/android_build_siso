@@ -19,23 +19,23 @@ import (
 // localSlotSizer sizes the local slots of a build while it runs, and the
 // Ninja pools with them.
 //
-// It reads the CPUs each time idle time can be read exactly to the
-// runnable tasks of the average step, and then sizes the slots. Each
-// waiting step counts with the CPUs that it, or else earlier steps running
-// the same command, used on average while they ran, and a step without a
-// record with the runnable tasks per held slot in the readings. Waiting
-// steps get slots while CPUs are left, with each expectation scaled to the
-// tasks that the latest reading shows, as
+// It reads CPU usage and runqueue wait on the interval given by
+// readingInterval, and then sizes the slots against the CPUs available to
+// this process. Each waiting step counts with the CPUs that it, or else
+// earlier steps running the same command, used on average while they ran,
+// and a step without a record with the runnable tasks per held slot in the
+// readings. Waiting steps get slots while CPUs are left, with each
+// expectation scaled to the tasks that the latest reading shows, as
 // slotMeasurement.tasksPerExpectedCPU describes.
 //
 // Each step runs in a separate cgroup, which reports the most memory the
 // step used. Each time a step finishes, and each time the kernel reports
 // that memory reached a cgroup limit, it limits the slots of each semaphore
 // to the waiting steps that fit in the free memory, in rank order, by the
-// memory that each step used when it last ran, or else that earlier steps
-// running the same command on other files used. A step that does not fit
-// is passed over, and the memory that becomes free is held for it, as
-// memoryHold describes.
+// memory that each step used when it last ran, or else the root-mean-square
+// peak of earlier steps running the same command on other files. A step
+// that does not fit is passed over, and the memory that becomes free is
+// held for it, as memoryHold describes.
 // It also sizes the slots again when a step begins to wait while the slots
 // are below the ceiling, as stepQueued describes. The peaks and the CPU
 // time of the steps are saved in a file read by the next build.
@@ -392,7 +392,7 @@ func (s *localSlotSizer) memoryReadFailed(ctx context.Context, err error) {
 // still take is subtracted from the free memory. Each step that got a slot
 // and did not start yet is subtracted at the estimate set for it.
 func (s *localSlotSizer) budget(now memoryUse, held []*slotTicket) (memoryBudget, bool) {
-	if s.estimates.memory.largest == 0 {
+	if !s.estimates.memory.hasEstimates() {
 		return memoryBudget{}, false
 	}
 	var notStarted machineresources.Bytes
@@ -439,7 +439,7 @@ func (s *localSlotSizer) limitToHeld() resizing {
 // is measured and a command has an estimate, and the start count otherwise,
 // as addSlotsForMemory and cpuRoom describe. s.mu must be held.
 func (s *localSlotSizer) ceiling() int {
-	if s.reading != nil && s.cgroups != nil && s.estimates.memory.largest != 0 {
+	if s.reading != nil && s.cgroups != nil && s.estimates.memory.hasEstimates() {
 		return s.most
 	}
 	return s.initial

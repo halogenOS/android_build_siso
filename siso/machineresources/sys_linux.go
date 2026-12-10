@@ -131,3 +131,9 @@ func (e *MemoryEvents) Close() error {
 	}
 	return errors.Join(errs...)
 }
+
+// isProcessGone reports whether err means a process or thread exited while
+// its /proc files were read.
+func isProcessGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH)
+}

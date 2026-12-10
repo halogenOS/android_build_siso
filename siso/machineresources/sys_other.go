@@ -5,7 +5,10 @@
 
 package machineresources
 
-import "errors"
+import (
+	"errors"
+	"os"
+)
 
 // FindCgroupDirs fails, as cgroups exist on Linux only.
 func FindCgroupDirs() ([]string, error) {
@@ -41,4 +44,8 @@ func (*MemoryEvents) Interrupt() error {
 // Close fails, as no MemoryEvents opens outside Linux.
 func (*MemoryEvents) Close() error {
 	return errors.ErrUnsupported
+}
+
+func isProcessGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist)
 }
