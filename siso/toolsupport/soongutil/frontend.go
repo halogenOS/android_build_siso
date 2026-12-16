@@ -36,8 +36,12 @@ type Frontend struct {
 
 	startTime time.Time
 
-	ch   chan *pb.Status
-	done chan struct{}
+	qmu    sync.Mutex
+	qcond  *sync.Cond
+	queue  []*pb.Status
+	closed bool
+	failed bool
+	done   chan struct{}
 
 	mu       sync.Mutex
 	building bool
@@ -49,39 +53,85 @@ func NewFrontend(ctx context.Context, w io.Writer) *Frontend {
 	f := &Frontend{
 		w:         w,
 		startTime: time.Now(),
-		ch:        make(chan *pb.Status, 10000),
 		done:      make(chan struct{}),
 	}
+	f.qcond = sync.NewCond(&f.qmu)
 	go f.run(ctx)
 	return f
+}
+
+// enqueue appends m to the outgoing queue without blocking build workers if
+// the reader pauses or lags behind. Messages are dropped only after Close or
+// after the writer fails.
+func (f *Frontend) enqueue(m *pb.Status) {
+	f.qmu.Lock()
+	if !f.closed && !f.failed {
+		f.queue = append(f.queue, m)
+		f.qcond.Signal()
+	}
+	f.qmu.Unlock()
+}
+
+func (f *Frontend) nextBatch() []*pb.Status {
+	f.qmu.Lock()
+	defer f.qmu.Unlock()
+	for len(f.queue) == 0 && !f.closed {
+		f.qcond.Wait()
+	}
+	if len(f.queue) == 0 {
+		return nil
+	}
+	batch := f.queue
+	f.queue = nil
+	return batch
+}
+
+func (f *Frontend) markFailed() {
+	f.qmu.Lock()
+	f.failed = true
+	f.queue = nil
+	f.qmu.Unlock()
 }
 
 func (f *Frontend) run(ctx context.Context) {
 	defer close(f.done)
 	var buf []byte
-	for m := range f.ch {
-		// Send the proto as a length-delimited message.
-		// size as Varint without tag.
-		b, err := proto.Marshal(m)
-		if err != nil {
-			clog.Warningf(ctx, "failed to marshal: %v", err)
-			continue
-		}
-		n := uint64(len(b))
-		buf = buf[:0]
-		buf = protowire.AppendVarint(buf, n)
-		buf = append(buf, b...)
-		_, err = f.w.Write(buf)
-		if err != nil {
-			clog.Warningf(ctx, "failed to send status: %v", err)
+	for {
+		batch := f.nextBatch()
+		if len(batch) == 0 {
 			return
+		}
+		for i, m := range batch {
+			batch[i] = nil
+			// Send the proto as a length-delimited message.
+			// size as Varint without tag.
+			b, err := proto.Marshal(m)
+			if err != nil {
+				clog.Warningf(ctx, "failed to marshal: %v", err)
+				continue
+			}
+			n := uint64(len(b))
+			buf = buf[:0]
+			buf = protowire.AppendVarint(buf, n)
+			buf = append(buf, b...)
+			_, err = f.w.Write(buf)
+			if err != nil {
+				clog.Warningf(ctx, "failed to send status: %v", err)
+				f.markFailed()
+				return
+			}
 		}
 	}
 }
 
 // Close closes the frontend and finishes writing.
 func (f *Frontend) Close() {
-	close(f.ch)
+	f.qmu.Lock()
+	if !f.closed {
+		f.closed = true
+		f.qcond.Broadcast()
+	}
+	f.qmu.Unlock()
 	<-f.done
 }
 
@@ -98,7 +148,7 @@ func (f *Frontend) PlanHasTotalSteps(total int) {
 			TotalEdges: proto.Uint32(uint32(f.total)),
 		},
 	}
-	f.ch <- m
+	f.enqueue(m)
 }
 
 // BuildActionStarted is called when build action started.
@@ -114,7 +164,7 @@ func (f *Frontend) BuildActionStarted(step *build.Step) {
 			// TODO: pass more info?
 		},
 	}
-	f.ch <- m
+	f.enqueue(m)
 }
 
 // BuildActionFinished is called when build action finished.
@@ -144,7 +194,7 @@ func (f *Frontend) BuildActionFinished(step *build.Step) {
 			// TODO: pass more info?
 		},
 	}
-	f.ch <- m
+	f.enqueue(m)
 }
 
 // BuildActionCanceled is called when build action canceled.
@@ -157,7 +207,7 @@ func (f *Frontend) BuildActionCanceled(step *build.Step) {
 			Canceled: proto.Bool(true),
 		},
 	}
-	f.ch <- m
+	f.enqueue(m)
 }
 
 // BuildStarted is called when build started.
@@ -171,7 +221,7 @@ func (f *Frontend) BuildStarted() {
 	m := &pb.Status{
 		BuildStarted: &pb.Status_BuildStarted{},
 	}
-	f.ch <- m
+	f.enqueue(m)
 }
 
 // BuildFinished is called when build finished.
@@ -182,7 +232,7 @@ func (f *Frontend) BuildFinished() {
 	m := &pb.Status{
 		BuildFinished: &pb.Status_BuildFinished{},
 	}
-	f.ch <- m
+	f.enqueue(m)
 }
 
 func (f *Frontend) message(level pb.Status_Message_Level, msg string) {
@@ -192,7 +242,7 @@ func (f *Frontend) message(level pb.Status_Message_Level, msg string) {
 			Message: proto.String(msg),
 		},
 	}
-	f.ch <- m
+	f.enqueue(m)
 }
 
 // PrintLines reports message lines at info level.
